@@ -8,11 +8,12 @@ import stat
 import subprocess
 import time
 
-from prometheus_client import start_http_server, Gauge
+from prometheus_client import Gauge, start_http_server
 
 logging.basicConfig(
     level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s"
 )
+logger = logging.getLogger("disk-monitor")
 
 # Define Prometheus metrics with 'device' label
 latency_min = Gauge(
@@ -85,12 +86,12 @@ def parse_ioping(output: str) -> tuple[list[float], float]:
 
 def run_ioping(device: str, count: int) -> None:
     try:
-        logging.info(f"Running ioping on {device} with {count} requests")
+        logger.info(f"Running ioping on {device} with {count} requests")
         exporter_status.labels(device=device).set(1)  # running
 
         cmd = ["ioping", "-D", "-c", str(count), device]
         output = subprocess.check_output(cmd, stderr=subprocess.STDOUT).decode("utf-8")
-        logging.debug(f"Raw ioping output:\n{output}")
+        logger.debug(f"Raw ioping output:\n{output}")
 
         latencies, iops = parse_ioping(output)
         for gauge, value in zip(
@@ -98,7 +99,7 @@ def run_ioping(device: str, count: int) -> None:
         ):
             gauge.labels(device=device).set(value)
         iops_active.labels(device=device).set(iops)
-        logging.info(
+        logger.info(
             "Latency (us): min=%.1f avg=%.1f max=%.1f mdev=%.1f, IOPS: %.0f",
             *latencies,
             iops,
@@ -107,10 +108,10 @@ def run_ioping(device: str, count: int) -> None:
         exporter_status.labels(device=device).set(2)  # success
 
     except subprocess.CalledProcessError as e:
-        logging.error(f"ioping failed on {device}: {e.output.decode().strip()}")
+        logger.error(f"ioping failed on {device}: {e.output.decode().strip()}")
         exporter_status.labels(device=device).set(3)
-    except Exception as ex:
-        logging.exception(f"Unexpected error while running ioping on {device}: {ex}")
+    except Exception:
+        logger.exception(f"Unexpected error while running ioping on {device}")
         exporter_status.labels(device=device).set(3)
 
 
@@ -129,7 +130,7 @@ if __name__ == "__main__":
 
     target = os.getenv("DISK_MONITOR_PATH") or "/var/lib/docker"
     device = resolve_device(target)
-    logging.info(
+    logger.info(
         f"Starting ioping exporter on {device} (for {target}), interval {args.interval_seconds}s"
     )
 
