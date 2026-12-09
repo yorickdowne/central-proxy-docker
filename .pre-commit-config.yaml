@@ -1,6 +1,6 @@
 ---
 default_language_version:
-  python: python3.13
+  python: python3.15
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
@@ -33,7 +33,7 @@ repos:
 
   # Python formatting & linting
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.12.12
+    rev: 39d9ac5938dadb73df0564a45f163e25ff9fa6e2
     hooks:
       - id: ruff-check
         args: [--fix]
@@ -41,12 +41,15 @@ repos:
 
   # Static typing
   - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: v1.17.1
+    rev: 412de98d50e846f31ea6f4b0ad036f2c24a7a024
     hooks:
       - id: mypy
         additional_dependencies:
           - boto3-stubs[route53,sts]
           - types-requests
+          - cloudflare
+          - tenacity
+        exclude: ^traefik-utils/app/tests/
 
   # Security (lightweight)
   - repo: https://github.com/PyCQA/bandit

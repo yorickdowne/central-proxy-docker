@@ -5,6 +5,16 @@
 
 version: 2
 updates:
+  - package-ecosystem: "uv"
+    allow:
+      - dependency-type: "all"
+    directory: "/traefik-utils/app"
+    schedule:
+      interval: "weekly"
+    groups:
+      uv-deps:
+        patterns:
+          - "*"
   - package-ecosystem: "pip"
     directories:
       - "*"

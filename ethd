@@ -28,9 +28,17 @@ version() {
 
 
 __prep_conffiles() {
-# Create custom-prom.yml if it doesn't exist
-  if [ ! -f "./prometheus/custom-prom.yml" ]; then
-    $__as_owner touch "./prometheus/custom-prom.yml"
+# Alloy metrics write targets. Copied once, so local edits survive updates
+  if [ ! -f "./alloy/prometheus-write.alloy" ]; then
+    $__as_owner cp "./alloy/prometheus-write.alloy.sample" "./alloy/prometheus-write.alloy"
+  fi
+# Traefik TLS options. Copied once, so local edits survive updates
+  if [ ! -f "./traefik-utils/tls.yml" ]; then
+    $__as_owner cp "./traefik-utils/tls.yml.sample" "./traefik-utils/tls.yml"
+  fi
+# Alloy Loki write targets. Copied once, so local edits survive updates
+  if [ ! -f "./alloy/loki-write.alloy" ]; then
+    $__as_owner cp "./alloy/loki-write.alloy.sample" "./alloy/loki-write.alloy"
   fi
   return
 }

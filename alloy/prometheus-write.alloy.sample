@@ -1,0 +1,37 @@
+// Adjust prometheus-write.alloy, but not .sample. ethd copies this to prometheus-write.alloy once
+// Scrape metrics and send them to one or more metrics stores. Nothing is sent until a target is uncommented.
+prometheus.scrape "docker_metrics" {
+  targets         = discovery.relabel.docker_metrics.output
+  forward_to      = [
+    // prometheus.remote_write.remote_prometheus.receiver,  // Uncomment to send to a remote metrics store
+    // prometheus.remote_write.local_prometheus.receiver,  // Uncomment to send to a Prometheus on this host, e.g. Eth Docker's
+  ]
+  scrape_interval = "15s"
+  scrape_timeout  = "12s"
+}
+
+prometheus.remote_write "remote_prometheus" {
+  external_labels = {
+    server = sys.env("LOGS_LABEL"),
+  }
+
+  endpoint {
+    url = "https://my-mimir.example.com/api/v1/push"  // Adjust to your Mimir/Thanos/VictoriaMetrics/Prometheus URL
+    http_headers = {
+      "X-Scope-OrgID" = ["primary"],
+      // "CF-Access-Client-Id" = ["<the-CF-id>"],
+      // "CF-Access-Client-Secret" = ["<the-CF-secret>"],
+    }
+    // basic_auth {
+    //  username = "<USERNAME>"
+    //  password = "<PASSWORD>"
+    // }
+  }
+}
+
+// Needs a Prometheus with --web.enable-remote-write-receiver, on a Docker network Alloy shares
+prometheus.remote_write "local_prometheus" {
+  endpoint {
+    url = "http://prometheus:9090/api/v1/write"
+  }
+}
