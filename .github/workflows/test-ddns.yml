@@ -7,6 +7,10 @@ on:
       - "traefik-utils/**"
       - ".github/workflows/test-ddns.yml"
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
