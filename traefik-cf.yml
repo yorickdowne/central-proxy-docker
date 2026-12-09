@@ -75,15 +75,6 @@ services:
       - logs.collect=true
     <<: *logging
 
-  curl-jq:
-    image: curl-jq:local
-    pull_policy: never
-    build:
-      context: ./traefik-utils
-      dockerfile: Dockerfile.jq
-    restart: "no"
-    profiles: ["tools"]
-
 volumes:
   certs:
 
