@@ -4,93 +4,143 @@ set -Eeuo pipefail
 __project_name="Central Proxy Docker"
 __app_name="Central Proxy"
 __sample_service="traefik"
+__min_ubuntu=22
+__eol_min_ubuntu=2027-05-31
+__upgrade_ubuntu="Guide to upgrading to 24.04: https://gist.github.com/yorickdowne/94f1e5538007f4c9d3da7b22b0dc28a4 , consider an upgrade to 26.04 after that"
+__min_debian=12
+__eol_min_debian=2028-06-30
+__upgrade_debian="Guide to upgrading to 12: https://gist.github.com/yorickdowne/ec9e2c6f4f8a2ee93193469d285cd54c , consider an upgrade to 13 after that"
 __docker_exe="docker"
+__old_docker=0
+__docker_sudo=""
+__docker_version=""  # Set by __handle_docker, read by the main body
+__docker_major_version=""
 __compose_exe="docker compose"
-__compose_upgraded=0
+__compose_version=""  # These three are set by __check_compose_version, read by the main body
+__compose_major=""
+__compose_minor=""
+__old_compose=0
+__distro=""
+__os_major_version=""
+__os_minor_version=""
+__eol_os=0  # Set by __nag_os_version, read by its callers
+__non_interactive=0
+__debug=0  # Set by update from --debug or --trace, read by __env_migrate
+__env_file=.env
+__during_update=0
+__during_migrate=0
+__migrated=0  # Set by __env_migrate, read by update
+__keep_targets=1  # Set by update from --refresh-targets, read by __env_migrate
+__handler_ran=0
+__lock_file=""  # Set by update once it holds the lock, read by __handle_error
+__command=""
+__params=""
+__me=./ethd
+__auto_sudo=""
+__cannot_sudo=0
+__as_owner=""
+__owner=""
+__free_space=0  # Free space for Docker volumes. Set by __get_docker_free_space, read by its callers
+__docker_dir="/var/lib/docker"  # Set by __get_docker_free_space, read by space and __display_docker_dir
+__warning_msg=""  # Warnings shown after any command. Appended by checks, printed at the end of the main body
+__compose_project=""  # Compose project name, set by __get_compose_project_name
+__compose_project_exact=0  # 1 once read back from Compose itself
+__volumes=()  # This is a global to hand a result back from __project_volumes
 
 
 version() {
+  local compose_file
+
 # script version
   grep "^This is" README.md
   echo
-  __var="COMPOSE_FILE"
-  __get_value_from_env "${__var}" "${__env_file}" "__value"
+  __get_value_from_env "COMPOSE_FILE" "${__env_file}" "compose_file"
 # Client versions
-# Adjust for your clients and how to check their version
-  case "${__value}" in
+  case "${compose_file}" in
     *traefik-*.yml* )
       echo "Traefik"
       __docompose exec traefik traefik version
       echo
-      ;;&
+      ;;
   esac
 }
 
 
 __prep_conffiles() {
-# Alloy metrics write targets. Copied once, so local edits survive updates
-  if [ ! -f "./alloy/prometheus-write.alloy" ]; then
-    $__as_owner cp "./alloy/prometheus-write.alloy.sample" "./alloy/prometheus-write.alloy"
-  fi
-# Traefik TLS options. Copied once, so local edits survive updates
-  if [ ! -f "./traefik-utils/tls.yml" ]; then
-    $__as_owner cp "./traefik-utils/tls.yml.sample" "./traefik-utils/tls.yml"
-  fi
-# Alloy Loki write targets. Copied once, so local edits survive updates
-  if [ ! -f "./alloy/loki-write.alloy" ]; then
-    $__as_owner cp "./alloy/loki-write.alloy.sample" "./alloy/loki-write.alloy"
-  fi
-  return
+  local conf
+
+  # Config files copied once from their samples, so local edits survive updates
+  for conf in ./traefik-utils/tls.yml ./alloy/loki-write.alloy ./alloy/prometheus-write.alloy; do
+    if [[ ! -f "${conf}" ]]; then
+      ${__as_owner} cp "${conf}.sample" "${conf}"
+    fi
+  done
+}
+
+
+start() {
+  __docompose up -d --remove-orphans "$@"
 }
 
 
 __env_migrate() {
-  if [ ! -f "${__env_file}" ]; then
+# Adjust - variables that were renamed: old name in old_vars, new name at the same position in new_vars
+  local old_vars=( )
+  local new_vars=( )
+  local error
+  local line
+  local index
+  local var
+  local varname
+  local value
+  local found
+  local target_ver
+  local source_ver
+
+  if [[ ! -f "${__env_file}" ]]; then
     return 0
   fi
 
-  __old_vars=( )
-  __new_vars=( )
-
-  __var=ENV_VERSION
-  __get_value_from_env "${__var}" "default.env" "__target_ver"
-  __get_value_from_env "${__var}" "${__env_file}" "__source_ver"
-
-  if [ "${__debug}" -eq 1 ]; then  # Find any values in default.env that contain dashes
-    __error=0
-    while IFS= read -r __line; do
+  if [[ "${__debug}" -eq 1 ]]; then  # Find any values in default.env that contain dashes
+    error=0
+    while IFS= read -r line; do
       # Skip blank lines and comments
-      [[ -z "${__line}" || "${__line}" =~ ^# ]] && continue
+      [[ -z "${line}" || "${line}" =~ ^# ]] && continue
 
       # Warn on dash-containing variable names
-      if [[ "${__line}" =~ ^([A-Za-z0-9_-]+)= ]]; then
-        __varname="${BASH_REMATCH[1]}"
-        if [[ "${__varname}" = *-* ]]; then
-          echo "❌ Error: Variable '${__varname}' contains a dash and would not be usable in Bash."
-          (( ++__error ))
+      if [[ "${line}" =~ ^([A-Za-z0-9_-]+)= ]]; then
+        varname="${BASH_REMATCH[1]}"
+        if [[ "${varname}" = *-* ]]; then
+          echo "❌ Error: Variable '${varname}' contains a dash and would not be usable in Bash."
+          (( ++error ))
         fi
-        if [[ "${__varname}" = "ENV_VERSION" ]]; then
-          continue
-        fi
-      else
-        continue  # Doesn't match variable assignment format
       fi
     done < "./default.env"
-    if [ "${__error}" -gt 0 ]; then
+    if [[ "${error}" -gt 0 ]]; then
       exit 1
     fi
   fi
 
-# shellcheck disable=SC2154
-  if [[ "${__keep_targets}" -eq 1 && "${__target_ver}" -le "${__source_ver}" ]]; then # No changes in template, do nothing
+  var=ENV_VERSION
+  __get_value_from_env "${var}" "default.env" "target_ver"
+  __get_value_from_env "${var}" "${__env_file}" "source_ver"
+
+# A missing or garbled ENV_VERSION would break the arithmetic tests below. Treat it as the oldest version.
+  if [[ ! "${source_ver}" =~ ^[0-9]+$ ]]; then
+    echo "Warning: could not read a valid ENV_VERSION from ${__env_file}. Assuming version 1."
+    echo "Please check ${__env_file} after the update."
+    source_ver=1
+  fi
+
+  if [[ "${__keep_targets}" -eq 1 && "${target_ver}" -le "${source_ver}" ]]; then  # No changes in template, do nothing
     return 0
   fi
 
-  if [ "${__keep_targets}" -eq 0 ]; then
+  if [[ "${__keep_targets}" -eq 0 ]]; then
     echo "Refreshing build targets in ${__env_file}"
   fi
-  if [[ "${__target_ver}" -gt "${__source_ver}" ]]; then
-    echo "Migrating ${__env_file} to version ${__target_ver}"
+  if [[ "${target_ver}" -gt "${source_ver}" ]]; then
+    echo "Migrating ${__env_file} to version ${target_ver}"
   fi
 
   ${__as_owner} cp "${__env_file}" "${__env_file}".source
@@ -99,35 +149,35 @@ __env_migrate() {
   ${__as_owner} cp default.env "${__env_file}"
 
   # Migrate over user settings
-  while IFS= read -r __line; do  # read default.env and process all variables in it
+  while IFS= read -r line; do  # read default.env and process all variables in it
     # Skip blank lines and comments
-    [[ -z "${__line}" || "${__line}" =~ ^# ]] && continue
+    [[ -z "${line}" || "${line}" =~ ^# ]] && continue
 
-    if [[ "${__line}" =~ ^([A-Za-z0-9_-]+)= ]]; then
-      __var="${BASH_REMATCH[1]}"
+    if [[ "${line}" =~ ^([A-Za-z0-9_-]+)= ]]; then
+      var="${BASH_REMATCH[1]}"
     else
       continue  # Doesn't match variable assignment format
     fi
-    if [[ "${__var}" = "ENV_VERSION" ]]; then
+    if [[ "${var}" = "ENV_VERSION" ]]; then
       continue
     fi
 
-    __get_value_from_env "${__var}" "${__env_file}.source" "__value"
-    if [ "${__found}" -eq 1 ]; then  # Only if variable isn't new in default.env
-      if [[ "${__keep_targets}" -eq 0 && "$__var" =~ (_TAG|_REPO|_DOCKERFILE)$ ]]; then
-        __get_value_from_env "${__var}" "default.env" "__value" # Reset build target to default.env value
+    __get_value_from_env "${var}" "${__env_file}.source" "value" "found"
+    if [[ "${found}" -eq 1 ]]; then  # Only if variable isn't new in default.env
+      if [[ "${__keep_targets}" -eq 0 && "${var}" =~ (_TAG|_REPO|_DOCKERFILE)$ ]]; then
+        __get_value_from_env "${var}" "default.env" "value"  # Reset build target to default.env value
       fi
       # Handle & gracefully, as well as multi-line
-      __update_value_in_env "${__var}" "$__value" "${__env_file}"
+      __update_value_in_env "${var}" "${value}" "${__env_file}"
     fi
   done < "./default.env"
 
   # Move value from old variable name(s) to new one(s)
-  for __index in "${!__old_vars[@]}"; do
-    __var=${__old_vars[__index]}
-    __get_value_from_env "${__var}" "${__env_file}.source" "__value"
-    if [ -n "${__value}" ]; then
-      __update_value_in_env "${__new_vars[__index]}" "$__value" "${__env_file}"
+  for index in "${!old_vars[@]}"; do
+    var="${old_vars[index]}"
+    __get_value_from_env "${var}" "${__env_file}.source" "value"
+    if [[ -n "${value}" ]]; then
+      __update_value_in_env "${new_vars[index]}" "${value}" "${__env_file}"
     fi
   done
   __during_migrate=0
@@ -135,223 +185,394 @@ __env_migrate() {
 
 
 __dodocker() {
-  $__docker_sudo $__docker_exe "$@"
+  ${__docker_sudo} ${__docker_exe} "$@"
 }
 
 
 __docompose() {
 # I want word splitting here
 # shellcheck disable=SC2086
-  $__docker_sudo $__compose_exe "$@"
+  ${__docker_sudo} ${__compose_exe} "$@"
+}
+
+
+# Echoes the project name Compose resolved for this directory, or nothing.
+# The YAML emitter quotes a name that would otherwise parse as another type -
+# a directory named "123" comes back as: name: "123" - so strip the quotes.
+# \042 and \047 are " and ', spelled in octal to keep the awk program quotable.
+__compose_config_project_name() {
+  local awk_exe
+
+  if [[ "$OSTYPE" = "darwin"* ]]; then
+    awk_exe="gawk"  # Built-in awk is BSD and may behave in ways I do not code for
+  else
+    awk_exe="awk"
+  fi
+
+#shellcheck disable=SC2016
+  __docompose config 2>/dev/null \
+    | ${awk_exe} -F': ' '/^name:/{ gsub(/^[\042\047]|[\042\047]$/, "", $2); print $2; exit }'
+}
+
+
+# Sets __compose_project to this install's Compose project name, which is what
+# prefixes the name of every volume Compose creates here.
+#
+# Read back from Compose's own resolution, and never computed independently:
+# Compose normalizes the directory name, stripping "." and anything else that
+# is legal in a directory name but not in a project name. Do not add
+# "--no-normalize" to "config", it suppresses the "name:" line.
+#
+# Compose needs .env to find COMPOSE_FILE, and terminate and cmd can run
+# without one. Without it, emulate Compose's own NormalizeProjectName:
+# lowercase, keep only [a-z0-9_-], trim leading "_" and "-". A fallback result
+# is not cached, so a later call still gets the exact name once .env exists.
+__get_compose_project_name() {
+  local name
+
+  if [[ "${__compose_project_exact}" -eq 1 ]]; then
+    return 0
+  fi
+
+  name=$(__compose_config_project_name) || name=""
+  if [[ -n "${name}" ]]; then
+    __compose_project="${name}"
+    __compose_project_exact=1
+    return 0
+  fi
+
+  name="${COMPOSE_PROJECT_NAME:-}"
+  if [[ -z "${name}" && -f "${__env_file}" ]]; then
+    __get_value_from_env "COMPOSE_PROJECT_NAME" "${__env_file}" "name"
+  fi
+  if [[ -z "${name}" ]]; then
+    name="$(basename "$(realpath .)")"
+  fi
+  __compose_project=$(printf '%s' "${name}" | tr '[:upper:]' '[:lower:]' \
+    | tr -cd 'a-z0-9_-' | sed -E 's/^[_-]+//')
+}
+
+
+# Sets __volumes to every Docker volume belonging to this copy of the project.
+# Compose labels the volumes it creates with the project name, and the label
+# filter is an exact match, unlike "-f name=", which is an unanchored regex.
+__project_volumes() {
+  local name
+  local compose_label
+  local ethd_label
+  local suffix
+
+  __volumes=()
+  __get_compose_project_name
+  if [[ -z "${__compose_project}" ]]; then
+    return 0
+  fi
+
+  while IFS=$'\t' read -r name compose_label ethd_label; do
+    if [[ -z "${name}" ]]; then
+      continue
+    fi
+    if [[ -n "${compose_label}" ]]; then
+      if [[ "${compose_label}" = "${__compose_project}" ]]; then
+        __volumes+=("${name}")
+      fi
+    elif [[ -n "${ethd_label}" ]]; then
+      if [[ "${ethd_label}" = "${__compose_project}" ]]; then
+        __volumes+=("${name}")
+      fi
+    elif [[ "${name}" == "${__compose_project}_"* ]]; then
+      suffix="${name#"${__compose_project}_"}"
+      if [[ "${suffix}" != *_* ]]; then
+        __volumes+=("${name}")
+      fi
+    fi
+  done < <(__dodocker volume ls --format \
+    '{{.Name}}'$'\t''{{.Label "com.docker.compose.project"}}'$'\t''{{.Label "io.ethdocker.project"}}')
+  return 0
 }
 
 
 __get_value_from_env() {
-  # Call with variable name to read, env file name, and global variable to assign the value to
-  # Also sets global __found
-  local __var_name="$1"
-  local __env_file="$2"
-  local __output_var="$3"
-  local __output
-  local __parsed_value
+  # Call with variable name to read, env file name, and variable to assign the value to.
+  # Optionally, add the name of a variable to set to 1 if the variable is in the env file, 0 if not.
+  # The output variables can be globals or locals of the caller (bash dynamic scoping)
+  local _var_name="$1"
+  local _env_file="$2"
+  local _output_var="$3"
+  local _found_var="${4:-}"
+  local _output
+  local _parsed_value
+  local _parsed_found
+  local _awk_exe
+  local _out_name
 
-  if [[ "${__output_var}" == "__parsed_value" || "${__output_var}" == "__output_var" \
-      || "${__output_var}" == "__output" || "${__output_var}" == "__env_file" \
-      || "${__output_var}" == "__var_name" ]]; then
-    echo "❌ __get_value_from_env was called with a conflicting output variable: $__output_var" >&2
-    echo "This is a bug."  >&2
-    exit 1
+  # Locals are "_name" because "printf -v" assigns by name - see CONTRIBUTING.md
+  for _out_name in "${_output_var}" "${_found_var}"; do
+    case "${_out_name}" in
+      _parsed_value|_parsed_found|_output_var|_found_var|_output|_env_file|_var_name|_awk_exe|_out_name)
+        echo "__get_value_from_env was called with a conflicting output variable: ${_out_name}"
+        echo "This is a bug."
+        exit 70
+        ;;
+    esac
+  done
+
+  if [[ "$OSTYPE" = "darwin"* ]]; then
+    _awk_exe="gawk"  # Built-in awk can't handle multi-line. Does require brew install gawk
+  else
+    _awk_exe="awk"
   fi
 
-  __output=$(awk -v var="$__var_name" '
+#shellcheck disable=SC2016
+  _output=$(${_awk_exe} -v var="${_var_name}" '
     BEGIN { __found = 0; __value = "" }
 
     # Skip empty lines and comments
-    /^#|^\s*$/ {
+    /^[[:space:]]*($|#)/ {
       next
     }
 
-    # Match single-line unquoted value
-    $0 ~ "^[ \t]*"var"=[^\"].*$" {
-      gsub("^[ \t]*"var"=", "")
+    # Match single-line unquoted __value
+    $0 ~ "^[ \t]*" var "=" && $0 !~ "^[ \t]*" var "=[ \t]*[\"'\'']" {
+      sub("^[ \t]*"var"=", "")
       gsub(/^[ \t]*|[ \t]*$/, "", $0)
       __value = $0
       __found = 1
       exit
     }
 
-    # Match empty unquoted value
+    # Match empty unquoted __value
     $0 ~ "^[ \t]*"var"=$" {
-       __value = ""
-       __found = 1
-       exit
+      __value = ""
+      __found = 1
+      exit
     }
 
-    # Match a quoted single-line value
-    $0 ~ "^[ \t]*"var"=\"[^\"]*\"[ \t]*$" {
-      gsub("^[ \t]*"var"=\"", "")
-      gsub(/"[ \t]*$/, "", $0)
+    # Single-line DOUBLE-quoted: VAR="..."; allow trailing spaces
+    $0 ~ "^[ \t]*" var "=\"[^\"]*\"[ \t]*$" {
+      sub("^[ \t]*" var "=\"", "", $0)
+      sub(/"[ \t]*$/, "", $0)
       __value = "\"" $0 "\""
       __found = 1
       exit
     }
 
-    # Match the start of a multi-line value (with opening quote)
-    $0 ~ "^[ \t]*"var"=\"[^\"]*$" {
-      gsub("^[ \t]*"var"=\"", "")
-      __value = "\"" $0 "\n"
+    # Single-line SINGLE-quoted: VAR='\''...'\''; allow trailing spaces
+    $0 ~ "^[ \t]*" var "='\''[^'\'']*'\''[ \t]*$" {
+      sub("^[ \t]*" var "='\''", "", $0)
+      sub(/'\''[ \t]*$/, "", $0)
+      __value = "'"'"'" $0 "'"'"'"
+      __found = 1
+      exit
+    }
+
+    # Match the start of a multi-line __value (with opening double or single quote)
+    $0 ~ "^[ \t]*"var"=\"[^\"]*$" || $0 ~ "^[ \t]*" var "='\''[^'\'']*$" {
+      # Pick which quote we matched and strip the var=<quote> prefix
+      if ($0 ~ "^[ \t]*" var "=\"[^\"]*$") {
+        __q="\""; sub("^[ \t]*" var "=\"", "", $0)
+      } else {
+        __q="'\''";  sub("^[ \t]*" var "='\''", "", $0)
+      }
+      # Accumulator starts with the opening quote, plus first chunk + newline
+      __value = __q $0 "\n"
       __found = 1
       next
     }
 
-    # Continue collecting lines for a multi-line value
-    __found && !/"[ \t]*$/ {
+    # Continue collecting lines for a multi-line __value
+    __found && ($0 !~ (__q=="\"" ? "\"[ \t]*$" : "'\''[ \t]*$")) {
       __value = __value $0 "\n"
       next
     }
 
-    # End of a multi-line value (with closing quote)
-    __found && /"[ \t]*$/ {
-      gsub(/[ \t]*"[ \t]*$/, "")
-      __value = __value $0 "\""
+    # End of a multi-line __value (with closing quote)
+    __found && ($0 ~ (__q=="\"" ? "\"[ \t]*$" : "'\''[ \t]*$")) {
+      # Remove the trailing quote + any spaces/tabs around it
+      if (__q == "\"") {
+        sub(/[ \t]*"[ \t]*$/, "", $0)
+      } else {
+        sub(/[ \t]*'\''[ \t]*$/, "", $0)
+      }
+      __value = __value $0 __q
       __found = 1
       exit
     }
 
     END {
       # Print here-doc style so we can parse with awk
-      # Print the value as is, including quotes for multi-line
+      # Print the __value as is, including quotes for multi-line
       print "__value<<EOF"
       print __value
       print "EOF"
       print "__found=" __found
     }
-  ' "$__env_file")
+  ' "${_env_file}")
 
   # Parse __value using here-doc style
-  __parsed_value=$(awk '/^__value<<EOF$/ {getline; while ($0 != "EOF") { print; getline } }' <<< "$__output")
-  # Parse __found directly into a global variable
-  __found=$(awk -F= '/^__found=/ {print $2}' <<< "$__output")
+#shellcheck disable=SC2016
+  _parsed_value=$(${_awk_exe} '/^__value<<EOF$/ {getline; while ($0 != "EOF") { print; getline } }' <<< "${_output}")
+  # Parse __found, and hand it back only if the caller asked for it
+#shellcheck disable=SC2016
+  _parsed_found=$(${_awk_exe} -F= '/^__found=/ {print $2}' <<< "${_output}")
+  if [[ -n "${_found_var}" ]]; then
+    printf -v "${_found_var}" '%s' "${_parsed_found}"
+  fi
 
-  # assign value to caller’s variable
-  printf -v "$__output_var" '%s' "$__parsed_value"
+  # assign __value to caller’s variable
+  printf -v "${_output_var}" '%s' "${_parsed_value}"
 }
 
 
 __update_value_in_env() {
-# Call as __update_value_in_env "$__var" "$__value" "$__env_file"
-  local __var_name="$1"
-  local __new_value="$2"
-  local __env_file="$3"
+# Call as __update_value_in_env "${var}" "${value}" "${env_file}"
+  local var_name="$1"
+  local new_value="$2"
+  local env_file="$3"
+  local escaped_value
+  local awk_exe
+
+  if [[ "$OSTYPE" = "darwin"* ]]; then
+    awk_exe="gawk"  # Built-in awk can't handle multi-line. Does require brew install gawk
+  else
+    awk_exe="awk"
+  fi
 
   # Escape backslashes for safety
-  local __escaped_value
-  __escaped_value=$(printf '%s' "${__new_value}" | sed 's/\\/\\\\/g')
+  escaped_value=$(printf '%s' "${new_value}" | sed 's/\\/\\\\/g')
 
   # Check if the variable already exists in the .env file
-  if grep -q "^[ \t]*${__var_name}=" "${__env_file}"; then
+  if grep -q "^[ \t]*${var_name}=" "${env_file}"; then
     # Variable exists, update it
-    awk -v var="${__var_name}" -v new_value="${__escaped_value}" '
-      BEGIN { in_block = 0; multi_line = 0 }
-
-      # Match the line that starts with the variable name
+#shellcheck disable=SC2016
+    ${awk_exe} -v var="${var_name}" -v new_value="${escaped_value}" '
+      BEGIN { in_block = 0; multi_line = 0; __q="" }
+      # Start of the target variable
       $0 ~ "^[ \t]*" var "=" {
-        # If the value starts with a quote, it may be a multi-line
+        # Determine opening quote (if any)
         if ($0 ~ "^[ \t]*" var "=\"") {
-          # Start of multi-line value
-          multi_line = 1
-          # Print the variable name with the new value, replacing & safely
-          gsub(/&/, "\\&", new_value)
-          print var "=" new_value
-        } else {
-          # Single-line value
-          gsub(/&/, "\\&", new_value)
-          print var "=" new_value
+          __q = "\""
+          # If there is NOT a second " later on the line, it is multiline
+          if ($0 !~ "^[ \t]*" var "=\".*\"[ \t]*$")
+            multi_line = 1
+          else
+            multi_line = 0
         }
-        # Set the flag to indicate we are processing the target variable block
+        else if ($0 ~ "^[ \t]*" var "='\''") {
+          __q = "'\''"
+          # If there is NOT a second '\'' later on the line, it is multiline
+          if ($0 !~ "^[ \t]*" var "='\''.*'\''[ \t]*$")
+            multi_line = 1
+          else
+            multi_line = 0
+        }
+        else {
+          __q = ""
+          multi_line = 0
+        }
+
+        # Replace with new value, verbatim (already escaped upstream)
+        gsub(/&/, "\\&", new_value)   # AWK print safety
+        print var "=" new_value
+
         in_block = 1
         next
       }
 
-      # If we encounter a new variable definition, stop skipping lines
-      /^[A-Z_][A-Z0-9_]*=/ && in_block {
-        in_block = 0
-        multi_line = 0
+      # A new variable definition resets skipping
+      /^[ \t]*[A-Z_][A-Z0-9_]*=/ && in_block {
+        in_block=0
+        multi_line=0
+        __q=""
       }
-      # Continue to skip lines in a multi-line block if multi_line is true
-      multi_line && !/"[ \t]*$/ {
+
+      # Skip multiline content until closing quote line
+      multi_line && ( $0 !~ (__q=="\"" ? "\"[ \t]*$" : "'\''[ \t]*$") ) {
         next
       }
 
-      # If we reach the end of a multi-line value, reset flags
-      multi_line && /"[ \t]*$/ {
-        in_block = 0
-        multi_line = 0
+      # Closing line of the multi-line block: consume it and reset
+      multi_line && ( $0 ~ (__q=="\"" ? "\"[ \t]*$" : "'\''[ \t]*$") ) {
+        in_block=0
+        multi_line=0
+        __q=""
         next
       }
 
       # Print all lines if not in the target variable block
       { print }
-    ' "${__env_file}" | ${__as_owner} tee "${__env_file}.tmp" >/dev/null
-    ${__as_owner} mv "${__env_file}.tmp" "${__env_file}"
+    ' "${env_file}" | ${__as_owner} tee "${env_file}.tmp" >/dev/null
+    ${__as_owner} mv "${env_file}.tmp" "${env_file}"
   else
     # Variable does not exist, append it
-    printf "%s=%s\n" "${__var_name}" "${__escaped_value}" | ${__as_owner} tee -a "${__env_file}" >/dev/null
+    printf "%s=%s\n" "${var_name}" "${escaped_value}" | ${__as_owner} tee -a "${env_file}" >/dev/null
   fi
 }
 
 
 __determine_distro() {
-  # Determine OS platform
-  __uname=$(uname | tr "[:upper:]" "[:lower:]")
-  # If Linux, try to determine specific distribution
-  if [ "$__uname" == "linux" ]; then
-    # If available, use LSB to identify distribution
-    if [ -n "$(which lsb_release 2>/dev/null)" ]; then
+  local uname
+
+# Determine OS platform
+  uname=$(uname | tr "[:upper:]" "[:lower:]")
+# If Linux, try to determine specific distribution
+  if [[ "${uname}" = "linux" ]]; then
+# If available, use LSB to identify distribution
+    if [[ -n "$(command -v lsb_release 2>/dev/null)" ]]; then
       __distro=$(lsb_release -i | cut -d: -f2 | sed s/'^\t'//)
-    # Otherwise, use release info file
+# Otherwise, use release info file
     else
-      __distro=$(find /etc -maxdepth 1 -type f -name '[A-Za-z]*[_-][rv]e[lr]*' | grep -v "lsb" | cut -d'/' -f3 | cut -d'-' -f1 | cut -d'_' -f1)
+      __distro=$(find /etc -maxdepth 1 -type f -name '[A-Za-z]*[_-][rv]e[lr]*' \
+        | grep -v "lsb" | cut -d'/' -f3 | cut -d'-' -f1 | cut -d'_' -f1)
     fi
   else
     __distro=""
   fi
-  # For everything else (or if above failed), just use generic identifier
-  [ "$__distro" == "" ] && __distro=$__uname
-  unset __uname
-  __distro=$(echo "$__distro" | tr "[:upper:]" "[:lower:]")
+# For everything else (or if above failed), just use generic identifier
+  [[ -z "${__distro}" ]] && __distro="${uname}"
+  __distro=$(echo "${__distro}" | tr "[:upper:]" "[:lower:]")
 
-  if [[ "$__distro" = "ubuntu" ]]; then
-    if [ "$__cannot_sudo" -eq 0 ]; then
+  if [[ "${__distro}" = "ubuntu" ]]; then
+    if [[ "${__cannot_sudo}" -eq 0 ]]; then
       if ! dpkg-query -W -f='${Status}' lsb-release 2>/dev/null | grep -q "ok installed"; then
+        echo "Installing lsb-release"
         ${__auto_sudo} apt-get update && ${__auto_sudo} apt-get -y install lsb-release
       fi
     fi
-    if [ -n "$(command -v lsb_release 2>/dev/null)" ]; then
+    if [[ -n "$(command -v lsb_release 2>/dev/null)" ]]; then
       __os_major_version=$(lsb_release -r | cut -d: -f2 | sed s/'^\t'// | cut -d. -f1)
+      __os_minor_version=$(lsb_release -r | cut -d: -f2 | sed s/'^\t'// | cut -d. -f2)
     else
-      __os_major_version=24 # Without sudo and lsb_release let's just skip the check
+      __os_major_version=24  # Without sudo and lsb_release let's just skip the check
+      __os_minor_version=04
     fi
-  elif [[ "$__distro" =~ "debian" ]]; then
-    if [ "$__cannot_sudo" -eq 0 ]; then
+  elif [[ "${__distro}" =~ "debian" ]]; then
+    if [[ "${__cannot_sudo}" -eq 0 ]]; then
       if ! dpkg-query -W -f='${Status}' lsb-release 2>/dev/null | grep -q "ok installed"; then
+        echo "Installing lsb-release"
         ${__auto_sudo} apt-get update && ${__auto_sudo} apt-get -y install lsb-release
       fi
     fi
-    if [ -n "$(command -v lsb_release 2>/dev/null)" ]; then
+    if [[ -n "$(command -v lsb_release 2>/dev/null)" && $(lsb_release -r | cut -f2 2>/dev/null) =~ ^[0-9]+$ ]]; then
       __os_major_version=$(lsb_release -r | cut -f2)
+      __os_minor_version=0
     else
-      __os_major_version=12 # Without sudo and lsb_release let's just skip the check
+      __os_major_version=12  # Without sudo and lsb_release let's just skip the check
+      __os_minor_version=0
     fi
   fi
 }
 
 
-__handle_docker_sudo() {
-  if [[ "$__distro" =~ "debian" || "$__distro" = "ubuntu" ]] && ! grep -qi microsoft /proc/version; then
+__handle_docker() {
+  local exitstatus
+
+  if [[ "${__distro}" =~ (debian|ubuntu) ]] && ! grep -qi microsoft /proc/version; then
+    set +e
     systemctl status docker >/dev/null
-    __result=$?
-    if [ ! "${__result}" -eq 0 ]; then
+    exitstatus=$?
+    set -e
+    if [[ "${exitstatus}" -ne 0 ]]; then
       echo "The Docker daemon is not running. Please check Docker installation."
       echo "\"sudo systemctl status docker\" and \"sudo journalctl -fu docker\" will be helpful."
       echo "Aborting."
@@ -360,8 +581,8 @@ __handle_docker_sudo() {
   fi
 
   __docker_version=$(docker --version | awk '{ gsub(/,/, "", $3); print $3 }')
-  __docker_major_version=$(docker --version | awk '{ split($3, version, "."); print version[1]; }')
-  if [ "${__docker_major_version}" -lt 23 ]; then
+  __docker_major_version="${__docker_version%%.*}"
+  if [[ "${__docker_major_version}" -lt 23 ]]; then
     __old_docker=1
     echo "Docker ${__docker_version} detected"
   else
@@ -370,7 +591,7 @@ __handle_docker_sudo() {
 
   __docker_sudo=""
   if ! docker images >/dev/null 2>&1; then
-    if [ "$__cannot_sudo" -eq 1 ]; then
+    if [[ "${__cannot_sudo}" -eq 1 ]]; then
       echo "Cannot call Docker and cannot use sudo. Please make your user part of the docker group"
       exit 1
     fi
@@ -382,12 +603,12 @@ __handle_docker_sudo() {
 
 __handle_root() {
   __cannot_sudo=0
-  if [ "${EUID}" -eq 0 ]; then
-    __as_owner="sudo -u ${OWNER}"
+  if [[ "${EUID}" -eq 0 ]]; then
+    __as_owner="sudo -u ${__owner}"
     __auto_sudo=""
   else
     __as_owner=""
-    if groups | grep -q '\bsudo\b' || groups | grep -q '\badmin\b'; then
+    if id -nG | grep -qwE 'sudo|admin'; then
       __auto_sudo="sudo"
     else
       __auto_sudo=""
@@ -397,87 +618,121 @@ __handle_root() {
 }
 
 
+# Always called after __handle_docker, so that ${__docker_sudo} is set
 __check_compose_version() {
-# Check for Compose V2 (docker compose) vs Compose V1 (docker-compose)
-  if docker compose version >/dev/null 2>&1; then
-    __old_compose=0
-  else
+  local yn
+
+# Check for Compose V2+ (docker compose) vs Compose V1 (docker-compose)
+  if ${__docker_sudo} ${__docker_exe} compose version >/dev/null 2>&1; then
+    __compose_version=$(${__docker_sudo} ${__docker_exe} compose version | sed -n -E -e "s/.*version [v]?([0-9.-]*).*/\1/ip")
+    __compose_major=${__compose_version%%.*}
+    __compose_minor=${__compose_version#*.}
+    __compose_minor=${__compose_minor%%.*}
+    if [[ "${__compose_major}" -eq 1 ]]; then
+      __old_compose=1
+    elif [[ "${__compose_major}" -eq 2 && "${__compose_minor}" -lt 18 ]]; then
+      __old_compose=1
+      __warning_msg+="\nYou are using Docker Compose ${__compose_version}, which has been shown to cause issues with new features"
+      __warning_msg+="\n${__project_name} may require Compose v2.18.1 or later in future\n"
+      __warning_msg+="\nIt is recommended that you update Compose."
+      if [[ "${__distro}" =~ (debian|ubuntu) ]]; then
+        __warning_msg+="\nPlease do so by running: \"sudo apt update && sudo apt dist-upgrade\""
+      fi
+      __warning_msg+="\n"
+    fi
+  elif ${__docker_sudo} docker-compose --version >/dev/null 2>&1; then
     __old_compose=1
-    __compose_version=$($__docker_sudo docker-compose --version | sed -n -E -e "s/.*version [v]?([0-9.-]*).*/\1/ip")
-    if [ -n "${ETHDSECUNDO-}" ]  || [ ! "${__command}" = "update" ]; then # Don't run this twice
-      echo
-      echo "You are using docker-compose ${__compose_version}, which is unsupported by Docker, Inc."
-      echo "${__project_name} only supports Compose V2."
-      echo
-      echo "It is recommended that you replace Compose V1 with Compose V2."
+    __compose_version=$(${__docker_sudo} docker-compose --version | sed -n -E -e "s/.*version [v]?([0-9.-]*).*/\1/ip")
+    __compose_major=${__compose_version%%.*}
+    __compose_minor=${__compose_version#*.}
+    __compose_minor=${__compose_minor%%.*}
+  else
+    echo "Unable to find ${__docker_exe} compose. Please be sure it's installed"
+    echo "Aborting"
+    exit 1
+  fi
+
+  if [[ "${__compose_major}" -gt 1 ]]; then
+    return
+  fi
+
+  # The main body exits after this unless Compose was upgraded, so this does not run twice during update
+  echo
+  echo "You are using docker-compose ${__compose_version}, which is unsupported by Docker, Inc."
+  echo "${__project_name} only supports Compose V2."
+  echo
+  if [[ "${__distro}" = "ubuntu" ]]; then
+    echo "It is recommended that you replace Compose V1 with Compose V2."
+    if [[ "${__non_interactive}" -eq 0 && "${__cannot_sudo}" -eq 0 ]]; then
       while true; do
-        read -rp "Do you want to update Docker Compose to V2? (yes/no) " __yn
-        case $__yn in
-          [Nn]* ) echo "Please be sure to update Docker Compose yourself!"; break;;
-           * ) __upgrade_compose; break;;
+        read -rp "Do you want to update Docker Compose to V2? (yes/no) " yn
+        case "${yn}" in
+          [Nn]*)
+            echo "Please be sure to update Docker Compose yourself!"
+            echo "You can install it with \"sudo apt update && sudo apt install docker-compose-v2\"."
+            echo "You can remove the old docker-compose:"
+            echo "\"sudo apt-mark manual docker.io && sudo apt --autoremove remove docker-compose\""
+            break
+            ;;
+          *) __upgrade_compose; break;;
         esac
       done
     fi
+  elif [[ "${__distro}" =~ debian ]]; then
+    if dpkg-query -W -f='${Status}' docker.io 2>/dev/null | grep -q "ok installed"; then
+      if [[ "${__os_major_version}" -lt 13 ]]; then
+        echo "Debian ${__os_major_version}'s docker.io does not ship with Compose V2. Please replace docker.io with docker-ce"
+        echo "See https://ethdocker.com/Usage/Prerequisites#switching-from-dockerio-to-docker-ce"
+      else
+        echo "Debian ${__os_major_version} ships with Compose V2."
+        echo "This is very unexpected, and ${__project_name} is not sure what to recommend."
+      fi
+    else
+      echo "You appear to be using Docker CE, which ships with Compose V2."
+      echo "This is very unexpected, and ${__project_name} is not sure what to recommend."
+    fi
+  else
+    echo "${__project_name} does not know how to update Docker Compose on ${__distro}"
   fi
 }
 
 
+# Only offered on Ubuntu, see __check_compose_version
 __upgrade_compose() {
   if ! type -P docker-compose >/dev/null 2>&1; then
     echo "Docker Compose has already been updated to V2"
     return
   fi
-  echo "Updating Docker Compose to V2"
-  if [[ "$__distro" = "ubuntu" ]]; then
-    if [ "${__os_major_version}" -lt 22 ]; then
-      echo "${__project_name} cannot update Docker Compose on Ubuntu ${__os_major_version}."
-      echo "Consider upgrading to 22.04 and then 24.04."
-      exit 1
-    fi
-    if dpkg-query -W -f='${Status}' docker.io 2>/dev/null | grep -q "ok installed"; then
-      ${__auto_sudo} apt-mark manual docker.io
-    elif dpkg-query -W -f='${Status}' docker-ce 2>/dev/null | grep -q "ok installed"; then
-      ${__auto_sudo} apt-mark manual docker-ce
-    fi
-    ${__auto_sudo} apt-get remove -y docker-compose
-    echo "Removed docker-compose"
-    ${__auto_sudo} apt-get update
-    ${__auto_sudo} apt-get install -y docker-compose-v2 docker-buildx
-    echo "Installed docker-compose-v2"
-    __old_compose=0
-    __compose_upgraded=1
-  elif [[ "$__distro" =~ "debian" ]]; then
-    ${__auto_sudo} apt-get update && ${__auto_sudo} apt-get -y install ca-certificates curl gnupg
-    if [ "${__os_major_version}" -lt 11 ]; then
-      echo "${__project_name} cannot update Docker Compose on Debian ${__os_major_version}."
-      echo "Consider upgrading to 11 and then 12."
-      exit 1
-    fi
-    if dpkg-query -W -f='${Status}' docker.io 2>/dev/null | grep -q "ok installed"; then
-      ${__auto_sudo} apt-mark manual docker.io
-    elif dpkg-query -W -f='${Status}' docker-ce 2>/dev/null | grep -q "ok installed"; then
-      ${__auto_sudo} apt-mark manual docker-ce
-    fi
-    ${__auto_sudo} apt-get remove -y docker-compose
-    echo "Removed docker-compose"
-    ${__auto_sudo} mkdir -p /etc/apt/keyrings
-    ${__auto_sudo} curl -fsSL https://download.docker.com/linux/debian/gpg | ${__auto_sudo} gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg
-    ${__auto_sudo} echo \
-      "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/debian \
-      $(lsb_release -cs) stable" | ${__auto_sudo} tee /etc/apt/sources.list.d/docker.list > /dev/null
-    ${__auto_sudo} apt-get update
-    ${__auto_sudo} apt-get install -y docker-compose-plugin docker-buildx-plugin
-    echo "Installed docker-compose-plugin"
-    __old_compose=0
-    __compose_upgraded=1
-  else
-    echo "${__project_name} does not know how to update Docker Compose on $__distro"
+  if [[ ! "${__distro}" = "ubuntu" ]]; then
+    echo "${__project_name} does not know how to update Docker Compose on ${__distro}"
+    return
   fi
+  echo "Updating Docker Compose to V2"
+  __nag_os_version
+  if [[ "${__eol_os}" -eq 1 ]]; then
+    echo "${__project_name} cannot update Docker Compose on Ubuntu ${__os_major_version}."
+    exit 1
+  fi
+  ${__auto_sudo} apt-get update
+  ${__auto_sudo} apt-get install -y docker-compose-v2 docker-buildx
+  echo "Installed docker-compose-v2"
+  __old_compose=0
+  if dpkg-query -W -f='${Status}' docker.io 2>/dev/null | grep -q "ok installed"; then
+    ${__auto_sudo} apt-mark manual docker.io
+  elif dpkg-query -W -f='${Status}' docker-ce 2>/dev/null | grep -q "ok installed"; then
+    ${__auto_sudo} apt-mark manual docker-ce
+  fi
+  ${__auto_sudo} apt-get remove -y docker-compose
+  echo "Removed docker-compose"
+  __warning_msg+="\nYou updated Docker Compose to V2."
+  __warning_msg+="\nThe \"docker-compose\" command is gone and replaced with \"docker compose\".\n"
+  __warning_msg+="\nOptionally, you can switch to docker-ce."
+  __warning_msg+="\nPlease see https://ethdocker.com/Usage/Prerequisites#switching-from-dockerio-to-docker-ce for instructions.\n"
 }
 
 
 __check_for_snap() {
-  if [[ "$__distro" = "ubuntu" && -n "$(which snap)" ]] && snap list 2>/dev/null | grep -qw 'docker'; then
+  if [[ "${__distro}" = "ubuntu" && -n "$(command -v snap)" ]] && snap list 2>/dev/null | grep -qw 'docker'; then
     echo
     echo "WARNING! Snap Docker package detected. This WILL result in issues."
     echo "Removing the package will delete volumes and require a resync."
@@ -485,10 +740,8 @@ __check_for_snap() {
     echo "Doing so is still highly recommended however."
     echo
     echo "The exact steps depend a little on whether there already is an apt version of Docker installed as well,"
-    echo "but in a nutshell \"$__me stop\" followed by \"sudo snap remove --purge docker\" followed by a reboot,"
+    echo "but in a nutshell \"${__me} stop\" followed by \"sudo snap remove --purge docker\" followed by a reboot,"
     echo "and as needed install docker-ce or docker.io with apt."
-    echo
-    echo "Do join us on CryptoManufaktur Discord to work through this issue."
     echo
     echo "Aborting, this is not safe"
     exit 1
@@ -496,97 +749,116 @@ __check_for_snap() {
 }
 
 
-install() {
-  if [ "$__cannot_sudo" -eq 1 ]; then
-    echo "The install command requires the user to be part of the sudo group, or on macOS the admin group"
-    exit 1
+__install_docker() {
+  local repo
+  local user
+
+  if [[ "${__distro}" = "ubuntu" ]]; then
+    repo=ubuntu
+  elif [[ "${__distro}" =~ debian ]]; then
+    repo=debian
+  else
+    echo
+    echo "__install_docker() was called on ${__distro}, which is neither Debian nor Ubuntu."
+    echo "This is a bug."
+    exit 70
   fi
 
-  while true; do
-    read -rp "This will attempt to install Docker and make your user part of the docker group. Do you wish to continue? (no/yes) " __yn
-    case $__yn in
-      [Yy]* ) break;;
-      * ) echo "Aborting, no changes made"; exit 130;;
-    esac
-  done
-  if [[ "$__distro" = "ubuntu" ]]; then
-    if [ "${__os_major_version}" -lt 22 ]; then
-      echo "${__project_name} cannot install Docker on Ubuntu ${__os_major_version}."
-      echo "Consider upgrading to 22.04 and then 24.04."
-      exit 1
-    fi
-    if [ -z "$(which docker)" ]; then
-      ${__auto_sudo} apt-get update && ${__auto_sudo} apt-get install -y ca-certificates curl gnupg \
-        chrony pkg-config
-      ${__auto_sudo} mkdir -p /etc/apt/keyrings
-      ${__auto_sudo} curl -fsSL https://download.docker.com/linux/ubuntu/gpg | ${__auto_sudo} gpg --dearmor -o /etc/apt/keyrings/docker.gpg
-      ${__auto_sudo} echo \
-        "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu \
-        $(lsb_release -cs) stable" | ${__auto_sudo} tee /etc/apt/sources.list.d/docker.list > /dev/null
-      ${__auto_sudo} apt-get update
-      ${__auto_sudo} apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin \
-        docker-buildx-plugin
-      echo "Installed docker-ce and docker-compose-plugin"
-    else
-      echo "Docker is already installed"
-    fi
-    __groups=$(${__as_owner} groups)
-    if [[ ! "$__groups" =~ "docker" ]]; then
-      echo "Making your user part of the docker group"
-      ${__auto_sudo} usermod -aG docker "${OWNER}"
-      echo "Please run newgrp docker or log out and back in"
-    else
-      echo "Your user is already part of the docker group"
-    fi
-  elif [[ "$__distro" =~ "debian" ]]; then
-    if [ -z "$(which docker)" ]; then
-      ${__auto_sudo} apt-get update
-      ${__auto_sudo} apt-get -y install ca-certificates curl gnupg chrony pkg-config
-      if [ "${__os_major_version}" -lt 11 ]; then
-        echo "${__project_name} cannot install Docker on Debian ${__os_major_version}."
-        echo "Consider upgrading to 11 and then 12."
-        exit 1
-      fi
-      ${__auto_sudo} mkdir -p /etc/apt/keyrings
-      ${__auto_sudo} curl -fsSL https://download.docker.com/linux/debian/gpg | ${__auto_sudo} gpg --dearmor -o /etc/apt/keyrings/docker.gpg
-      ${__auto_sudo} echo \
-        "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/debian \
-        $(lsb_release -cs) stable" | ${__auto_sudo} tee /etc/apt/sources.list.d/docker.list > /dev/null
-      ${__auto_sudo} apt-get update
-      ${__auto_sudo} apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin \
-        docker-buildx-plugin
-      echo "Installed docker-ce and docker-compose-plugin"
-    else
-      echo "Docker is already installed"
-    fi
-    __groups=$(${__as_owner} groups)
-    if [[ ! "$__groups" =~ "docker" ]]; then
-      echo "Making your user part of the docker group"
-      ${__auto_sudo} usermod -aG docker "${OWNER}"
-      echo "Please run newgrp docker or log out and back in"
-    else
-      echo "Your user is already part of the docker group"
-    fi
-  else
-    echo "${__project_name} does not know how to install Docker on $__distro"
-    exit 1
+  if dpkg-query -W -f='${Status}' podman 2>/dev/null | grep -q "ok installed"; then
+    echo "Found podman. Will not install Docker, as it would conflict."
+    return
   fi
+
+  if [[ -z "$(command -v docker)" ]]; then
+    ${__auto_sudo} install -m 0755 -d /etc/apt/keyrings
+    ${__auto_sudo} curl -fsSL "https://download.docker.com/linux/${repo}/gpg" -o /etc/apt/keyrings/docker.asc
+    ${__auto_sudo} chmod a+r /etc/apt/keyrings/docker.asc
+    # A leftover one-line docker.list with a different Signed-By would make apt refuse both
+    ${__auto_sudo} rm -f /etc/apt/sources.list.d/docker.list
+    # shellcheck source=/dev/null
+    ${__auto_sudo} tee /etc/apt/sources.list.d/docker.sources >/dev/null <<EOF
+Types: deb
+URIs: https://download.docker.com/linux/${repo}
+Suites: $(. /etc/os-release && echo "${UBUNTU_CODENAME:-${VERSION_CODENAME}}")
+Components: stable
+Architectures: $(dpkg --print-architecture)
+Signed-By: /etc/apt/keyrings/docker.asc
+EOF
+    ${__auto_sudo} apt-get update
+    ${__auto_sudo} apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin \
+      docker-buildx-plugin
+    ${__auto_sudo} systemctl start systemd-logind
+    echo "Installed docker-ce and docker-compose-plugin"
+  else
+    echo "Docker is already installed"
+  fi
+
+  user="${SUDO_USER:-$(id -nu)}"
+  if ! id -nG "${user}" | grep -qw docker; then
+    echo "Making your user part of the docker group"
+    ${__auto_sudo} usermod -aG docker "${user}"
+    echo "Please log out and back in or run \"sudo su - $(id -un)\""
+  else
+    echo "Your user is already part of the docker group"
+  fi
+
   return 0
 }
 
 
-__get_docker_free_space() { # set __free_space to what's available to Docker
-  if [[ "$OSTYPE" == "darwin"* ]]; then # macOS doesn't expose docker root dir to the OS
+# Not called install(), which would shadow /usr/bin/install when ${__auto_sudo} is empty
+install_command() {
+  local yn
+
+  if [[ ! "${__distro}" =~ (ubuntu|debian) ]]; then
+    echo "${__project_name} does not know how to install Docker on ${__distro}"
+    return 0
+  fi
+
+  __nag_os_version
+  if [[ "${__eol_os}" -eq 1 ]]; then
+    echo "${__project_name} requires an upgraded Linux distribution to run install."
+    return 0
+  fi
+
+  if [[ "${__cannot_sudo}" -eq 1 ]]; then
+    echo "The install command requires the user to be part of the sudo group, or on macOS the admin group"
+    return 0
+  fi
+
+  echo "Installing packages that ${__me} requires or considers helpful"
+  echo
+  ${__auto_sudo} apt-get update
+  ${__auto_sudo} apt-get install -y ca-certificates curl gnupg chrony pkg-config screen ncdu
+
+  echo
+  read -rp "Do you want to install Docker and make your user part of the docker group? (no/yes) " yn
+  case "${yn}" in
+    [Yy]*) __install_docker;;
+    *) ;;
+  esac
+
+  if [[ -n "$(command -v docker)" ]]; then
+    __handle_docker
+  fi
+}
+
+
+# Sets global __free_space to what's available to Docker
+__get_docker_free_space() {
+  local regex
+
+  if [[ "$OSTYPE" = "darwin"* ]]; then  # macOS doesn't expose docker root dir to the OS
     __free_space=$(__dodocker run --rm -v macos-space-check:/dummy busybox df -P /dummy | awk '/[0-9]%/{print $(NF-2)}')
   else
     __docker_dir=$(__dodocker system info --format '{{.DockerRootDir}}')
     __free_space=$(df -P "${__docker_dir}" | awk '/[0-9]%/{print $(NF-2)}')
   fi
 
-  __regex='^[0-9]+$'
-  if ! [[ "${__free_space}" =~ $__regex ]] ; then
+  regex='^[0-9]+$'
+  if [[ ! "${__free_space}" =~ ${regex} ]]; then
     echo "Unable to determine free disk space. This is likely a bug."
-    if [[ "$OSTYPE" == "darwin"* ]]; then
+    if [[ "$OSTYPE" = "darwin"* ]]; then
       echo "df reports $(__dodocker run --rm -v macos-space-check:/dummy busybox df -P /dummy) and __free_space is ${__free_space}"
     else
       echo "df reports $(df -P "${__docker_dir}") and __free_space is ${__free_space}"
@@ -597,7 +869,7 @@ __get_docker_free_space() { # set __free_space to what's available to Docker
 
 
 __display_docker_dir() {
-  if [[ "$OSTYPE" == "darwin"* ]]; then # macOS doesn't expose docker root dir to the OS
+  if [[ "$OSTYPE" = "darwin"* ]]; then  # macOS doesn't expose docker root dir to the OS
     echo "Here's total and used space on Docker's virtual volume"
     __dodocker run --rm -v macos-space-check:/dummy busybox df -h /dummy
   else
@@ -608,16 +880,45 @@ __display_docker_dir() {
 
 
 __display_docker_volumes() {
+  local names
+  local awk_exe
+
+  if [[ "$OSTYPE" = "darwin"* ]]; then
+    awk_exe="gawk"  # Built-in awk can't take a multi-line -v value. Does require brew install gawk
+  else
+    awk_exe="awk"
+  fi
+
   echo
-  if [ -z "$(__dodocker volume ls -q -f "name=^$(basename "$(realpath .)")_[^_]+")" ]; then
+  __project_volumes
+  if [[ "${#__volumes[@]}" -eq 0 ]]; then
     echo "There are no Docker volumes for this copy of ${__project_name}"
     echo
   else
     echo "Here are the Docker volumes used by this copy of ${__project_name} and their space usage:"
-    __dodocker system df -v | grep -A 500 "VOLUME NAME" | grep "^$(basename "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
+    # Match the volume column against the names we already resolved, rather than regexing the table
+    names=$(printf '%s\n' "${__volumes[@]}")
+#shellcheck disable=SC2016
+    __dodocker system df -v | ${awk_exe} -v names="${names}" '
+      BEGIN { n = split(names, a, "\n"); for (i = 1; i <= n; i++) want[a[i]] = 1 }
+      /^VOLUME NAME/ { in_volumes = 1; next }
+      in_volumes && NF == 0 { in_volumes = 0; next }
+      in_volumes && ($1 in want)
+    '
     echo
   fi
-  echo "If there is some mystery space being taken up, try \"sudo ncdu /\"."
+  if command -v ncdu >/dev/null 2>&1; then
+    echo "If there is some mystery space being taken up, try \"sudo ncdu /\"."
+  else
+    echo "If there is some mystery space being taken up, install ncdu, then try \"sudo ncdu /\"."
+    if [[ "$OSTYPE" = "darwin"* ]]; then
+      echo "To install ncdu, run \"brew install ncdu\"."
+    elif [[ "${__distro}" =~ (ubuntu|debian) ]]; then
+      echo "To install ncdu, run \"sudo apt update && sudo apt install ncdu\"."
+    else
+      echo "How to install ncdu will be specific to your distribution ${__distro}."
+    fi
+  fi
   echo
 }
 
@@ -625,7 +926,7 @@ __display_docker_volumes() {
 space() {
   __get_docker_free_space
   echo
-  if [[ "$OSTYPE" == "darwin"* ]]; then # macOS doesn't expose docker root dir to the OS
+  if [[ "$OSTYPE" = "darwin"* ]]; then  # macOS doesn't expose docker root dir to the OS
     echo "You have $(( __free_space / 1024 / 1024 )) GiB free for Docker volumes"
   else
     echo "You have $(( __free_space / 1024 / 1024 )) GiB free on ${__docker_dir}"
@@ -650,20 +951,73 @@ __check_disk_space() {
 }
 
 
+# Both tells the user that their OS is old, and sets __eol_os for code that requires a min version
 __nag_os_version() {
-  if [[ "$__distro" = "ubuntu" ]]; then
-    if [ "${__os_major_version}" -lt 22 ]; then
-      echo
-      echo "Ubuntu ${__os_major_version} is older than the recommended 24.04 or 22.04 version."
-      echo
-      echo "Updating is neither urgent nor required, merely recommended."
+  local eol_epoch
+  local now_epoch
+  local days_diff
+
+  now_epoch=$(date +%s)
+
+  if [[ "${__distro}" = "ubuntu" && "${__os_major_version}" -le "${__min_ubuntu}" ]]; then
+    if ! eol_epoch=$(date -d "${__eol_min_ubuntu}" +%s 2>/dev/null); then
+      echo "Invalid EOL date: ${__eol_min_ubuntu}"
+      echo "This is a bug. Exiting so CI fails."
+      exit 70
     fi
-  elif [[ "$__distro" =~ "debian" ]]; then
-    if [ "${__os_major_version}" -lt 11 ]; then
+    days_diff=$(( (eol_epoch - now_epoch) / 86400 ))
+
+    if [[ "${__os_major_version}" -lt "${__min_ubuntu}" || "${days_diff}" -lt 0 ]]; then
       echo
-      echo "Debian ${__os_major_version} is older than the recommended 12 or 11 version."
+      echo "Ubuntu ${__os_major_version} is past the end of its standard support period."
+      echo "Updated Docker packages may no longer be available for this version, and it may not receive security updates."
+      echo "!! Upgrading is highly recommended !!"
       echo
-      echo "Updating is neither urgent nor required, merely recommended."
+      echo "${__upgrade_ubuntu}"
+      __eol_os=1
+    elif [[ "${days_diff}" -lt 30 ]]; then
+      echo
+      echo "Ubuntu ${__os_major_version} is approaching the end of its standard support period in ${days_diff} days."
+      echo "Upgrading before then is highly recommended."
+      echo
+      echo "${__upgrade_ubuntu}"
+    elif [[ "${days_diff}" -lt 90 ]]; then
+      echo
+      echo "Ubuntu ${__os_major_version} is approaching the end of its standard support period in ${days_diff} days."
+      echo "Scheduling an upgrade before then is recommended."
+      echo
+      echo "${__upgrade_ubuntu}"
+    fi
+  fi
+
+  if [[ "${__distro}" =~ "debian" && "${__os_major_version}" -le "${__min_debian}" ]]; then
+    if ! eol_epoch=$(date -d "${__eol_min_debian}" +%s 2>/dev/null); then
+      echo "Invalid EOL date: ${__eol_min_debian}"
+      echo "This is a bug. Exiting so CI fails."
+      exit 70
+    fi
+    days_diff=$(( (eol_epoch - now_epoch) / 86400 ))
+
+    if [[ "${__os_major_version}" -lt "${__min_debian}" || "${days_diff}" -lt 0 ]]; then
+      echo
+      echo "Debian ${__os_major_version} is past the end of its long term support period."
+      echo "Updated Docker packages may no longer be available for this version, and it may not receive security updates."
+      echo "!! Upgrading is highly recommended !!"
+      echo
+      echo "${__upgrade_debian}"
+      __eol_os=1
+    elif [[ "${days_diff}" -lt 30 ]]; then
+      echo
+      echo "Debian ${__os_major_version} is approaching the end of its long term support period in ${days_diff} days."
+      echo "Upgrading before then is highly recommended."
+      echo
+      echo "${__upgrade_debian}"
+    elif [[ "${days_diff}" -lt 90 ]]; then
+      echo
+      echo "Debian ${__os_major_version} is approaching the end of its long term support period in ${days_diff} days."
+      echo "Scheduling an upgrade before then is recommended."
+      echo
+      echo "${__upgrade_debian}"
     fi
   fi
 }
@@ -679,61 +1033,75 @@ __pull_and_build() {
 # Arguments are passed, but shellcheck doesn't recognize that
 # shellcheck disable=SC2120
 update() {
+  local script_dir
+  local lock_file
+  local dirty
+  local repo_free_space
+  local regex
+  local script_tag
+  local branch
+
+  if [[ "$*" =~ --debug ]]; then
+    __debug=1
+  fi
+  if [[ "$*" =~ --trace ]]; then
+    __debug=1
+    set -x
+  fi
+
 # Only one copy of update() should run per stack
-  local __script_dir
-  __script_dir="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
-  local __uniq_id="${__script_dir//\//_}"
-  local __lock_file="${__uniq_id}_lock"
-  ${__as_owner} touch "/tmp/${__lock_file}"
-  exec 200<"/tmp/${__lock_file}"
+  script_dir="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
+  lock_file="${script_dir//\//_}_lock"
+  ${__as_owner} touch "/tmp/${lock_file}"
+  exec 200<"/tmp/${lock_file}"
   if ! flock -n 200; then
     echo "Another instance of \"${__me} update\" is running. Aborting."
     exit 1
   fi
+  __lock_file="${lock_file}"  # Only now, so that __handle_error never removes another instance's lock file
 
   __during_update=1
-  if [[ $(${__as_owner} git status --porcelain) ]]; then
-    __dirty=1
+  if [[ -n "$(${__as_owner} git status --porcelain)" ]]; then
+    dirty=1
   else
-    __dirty=0
+    dirty=0
   fi
 
-  __free_space=$(df -P "$(pwd)" | awk '/[0-9]%/{print $(NF-2)}')
+  repo_free_space=$(df -P "$(pwd)" | awk '/[0-9]%/{print $(NF-2)}')
 
-  __regex='^[0-9]+$'
-  if ! [[ "${__free_space}" =~ $__regex ]] ; then
+  regex='^[0-9]+$'
+  if [[ ! "${repo_free_space}" =~ ${regex} ]]; then
     echo "Unable to determine free disk space. This is likely a bug."
-    echo "df reports $(df -P "$(pwd)") and __free_space is ${__free_space}"
+    echo "df reports $(df -P "$(pwd)") and free space is ${repo_free_space}"
     exit 70
-  elif [ "$(df -P "$(pwd)" | awk '/[0-9]%/{print $(NF-2)}')" -lt 1024 ]; then
+  elif [[ "${repo_free_space}" -lt 1024 ]]; then
     echo "You have less than 1 MiB of space left on $(pwd)."
     echo "Aborting, as an update is not safe."
     exit 1
   fi
 
   __get_docker_free_space
-  if [ "${__free_space}" -lt 1048576 ]; then
+  if [[ "${__free_space}" -lt 1048576 ]]; then
     echo "You have less than 1 GiB of space left for Docker volumes."
     echo "Aborting, as an update is not safe."
     exit 1
   fi
 
-  if [ -z "${ETHDSECUNDO-}" ]; then
+  if [[ -z "${ETHDSECUNDO-}" ]]; then
     set +e
     ${__as_owner} git config pull.rebase false
-    __var="SCRIPT_TAG"
-    __get_value_from_env "${__var}" "${__env_file}" "__value"
-    if [ -z "${__value}" ] || [ "${__value}" = "latest" ]; then
+    __get_value_from_env "SCRIPT_TAG" "${__env_file}" "script_tag"
+    if [[ -z "${script_tag}" || "${script_tag}" = "latest" ]]; then
       export ETHDPINNED=""
-      __branch=$(git rev-parse --abbrev-ref HEAD)
-      if [[ "${__branch}" =~ ^tag-* ]]; then
-        git checkout main
+      branch=$(git rev-parse --abbrev-ref HEAD)
+      if [[ "${branch}" =~ ^tag- ]]; then
+        ${__as_owner} git checkout main
       fi
       ${__as_owner} git pull
     else
-      export ETHDPINNED="${__value}"
+      export ETHDPINNED="${script_tag}"
       ${__as_owner} git fetch --tags
-      ${__as_owner} git checkout -B "tag-${__value}" "tags/${__value}"
+      ${__as_owner} git checkout -B "tag-${script_tag}" "tags/${script_tag}"
     fi
     export GITEXITCODE=$?
     set -e
@@ -743,64 +1111,61 @@ update() {
     exec "${BASH_SOURCE[0]}" update "$@"
   fi
 
-  __keep_targets=1
-  __debug=0
-  while :
-  do
-    if [ -z "${1+x}" ]; then
-      break
-    fi
+  while [[ "$#" -gt 0 ]]; do
     case "$1" in
       --refresh-targets | --reset-targets)
         __keep_targets=0
-        shift
         ;;
       --non-interactive)
         __non_interactive=1
-        shift
         ;;
-      --debug)
+      --debug | --trace)
         __debug=1
-        shift
         ;;
       *)
         echo "Error: Unknown option: $1" >&2
-        shift
         ;;
     esac
+    shift
   done
-  if [ "${ETHD_FRONTEND:-}" = "noninteractive" ]; then
+  if [[ "${ETHD_FRONTEND:-}" = "noninteractive" ]]; then
     __non_interactive=1
   fi
 
   __env_migrate
+  if [[ "${__migrated}" -eq 1 ]] && ! cmp -s "${__env_file}" "${__env_file}".source; then  # Create .bak early
+    ${__as_owner} cp "${__env_file}".source "${__env_file}".bak
+  fi
   __pull_and_build
 
-  if [ "${__migrated}" -eq 1 ] && ! cmp -s "${__env_file}" "${__env_file}".source; then
-    cp "${__env_file}".source "${__env_file}".bak
-    rm "${__env_file}".source
+  if [[ "${__migrated}" -eq 1 ]] && ! cmp -s "${__env_file}" "${__env_file}".source; then
+    ${__as_owner} rm "${__env_file}".source  # .bak was created earlier
     echo "Your ${__env_file} configuration settings have been migrated to a fresh copy. You can \
 find the original contents in ${__env_file}.bak."
+    if [[ "${__keep_targets}" -eq 0 ]]; then
+      echo "NB: If you made changes to the source or binary build targets, these have been \
+reset to defaults."
+    fi
     echo
     echo "List of changes made to ${__env_file} during migration - current on left, original on right:"
     echo
     diff -y --suppress-common-lines "${__env_file}" "${__env_file}".bak || true
   else
     echo "No changes made to ${__env_file} during update"
-    if [ -f "${__env_file}".source ]; then
+    if [[ -f "${__env_file}".source ]]; then
       ${__as_owner} rm "${__env_file}".source || true
     fi
   fi
   echo
-  if [ -z "${GITEXITCODE+x}" ] || [ "${GITEXITCODE}" -eq 0 ]; then
-    echo "A \"$__me up\" command will start using the new images and configuration."
+  if [[ -z "${GITEXITCODE+x}" || "${GITEXITCODE}" -eq 0 ]]; then
+    echo "A \"${__me} up\" command will start using the new images and configuration."
   else
     echo "WARNING"
     echo
     echo "Updating ${__project_name} failed during \"git pull\""
     echo
     echo "Please try \"git pull\" manually."
-    echo "Do not run \"$__me up\" until git can update ${__project_name}."
+    echo "Do not run \"${__me} up\" until git can update ${__project_name}."
     echo "The current partial update risks startup failure."
   fi
 
@@ -808,7 +1173,7 @@ find the original contents in ${__env_file}.bak."
 
   unset ETHDSECUNDO
   unset GITEXITCODE
-  if [ "${__dirty}" -eq 1 ]; then
+  if [[ "${dirty}" -eq 1 ]]; then
     echo
     echo "WARNING"
     echo
@@ -818,7 +1183,7 @@ find the original contents in ${__env_file}.bak."
     echo
     ${__as_owner} git status --porcelain
   fi
-  if [ -n "${ETHDPINNED:-}" ]; then
+  if [[ -n "${ETHDPINNED:-}" ]]; then
     echo "${__project_name} version is pinned to ${ETHDPINNED} in \".env\"."
     echo "Please make sure to run compatible client versions."
   fi
@@ -831,35 +1196,6 @@ find the original contents in ${__env_file}.bak."
 
 upgrade() {
   update
-}
-
-
-start() {
-  __docompose up -d --remove-orphans "$@"
-# If you have an init container, e.g. to grab a SNAPSHOT, delete the above line and run this in screen
-#  if ! type -P screen >/dev/null 2>&1; then
-#    ${__auto_sudo} apt-get update && ${__auto_sudo} apt-get install -y screen
-#  fi
-# If multiples of this stack may run on one host, distinguish by something unique. Otherwise just set a value here
-#  __var="NETWORK"
-# __get_value_from_env "${__var}" "${__env_file}" "__screen_id"
-# hellcheck disable=SC2154
-#  rm -f "/tmp/${__screen_id}-compose-screen.log"
-# hellcheck disable=SC2086
-#  screen -dmS "${__screen_id}-compose-session" -L -Logfile "/tmp/${__screen_id}-compose-screen.log" ${__compose_exe} up -d --remove-orphans "$@"
-#  echo "Running \"docker compose up -d\" in screen because of the init container."
-#  echo
-#  echo "If this is your first start and you are getting a SNAPSHOT, you can view the init logs:"
-#  echo "\"${__me} logs -f init\""
-#  echo
-#  echo "You can attach to the screen session with \"screen -r ${__screen_id}-compose-session\""
-#  echo
-#  echo "Waiting 5 seconds"
-#  sleep 5
-#  echo
-#  echo "Here's the output of docker compose so far:"
-#  cat "/tmp/${__screen_id}-compose-screen.log"
-#  echo
 }
 
 
@@ -902,47 +1238,79 @@ cmd() {
 
 
 terminate() {
-  if [ -z "$(__dodocker volume ls -q -f "name=^$(basename "$(realpath .)")_.+")" ]; then
+  local yn
+  local message
+
+  __project_volumes
+  if [[ "${#__volumes[@]}" -eq 0 ]]; then
     echo "There are no data stores - Docker volumes - left to remove for this ${__app_name}."
-    stop
-    exit 0
+    if [[ -f "${__env_file}" ]]; then
+      stop
+    fi
+    return 0
   fi
 
   while true; do
-    read -rp "WARNING - this action will destroy all data stores for this ${__app_name}. Do you wish to continue? (No/Yes) " __yn
-    case $__yn in
-      [Yy]es ) break;;
-      * ) echo "Aborting, no changes made"; exit 130;;
+    read -rp "WARNING - this action will destroy all data stores for this ${__app_name}. Do you wish to continue? \
+(No/Yes) " yn
+    case "${yn}" in
+      [Yy][Ee][Ss]) break;;
+      *) echo "Aborting, no changes made"; exit 130;;
     esac
   done
 
-  down
-# In this case I want the word splitting, so rm can remove all volumes
-# shellcheck disable=SC2046
-  __dodocker volume rm $(__dodocker volume ls -q -f "name=^$(basename "$(realpath .)")_.+")
+  if [[ -f "${__env_file}" ]]; then
+    stop
+    message="All containers stopped and all volumes deleted"
+  else
+    message="All volumes deleted. ${__project_name} is not configured, so no containers could be stopped."
+  fi
+
+  # Re-read, so the delete acts on current state rather than on a list taken
+  # before the confirmation prompt and the stop
+  __project_volumes
+  if [[ "${#__volumes[@]}" -gt 0 ]]; then
+    __dodocker volume rm "${__volumes[@]}"
+  fi
   echo
-  echo "All containers stopped and all volumes deleted"
+  echo "${message}"
   echo
 }
 
 
 __handle_error() {
+  local exitstatus=$1
+  local line=$2
+  local calling_line=$3
+
+  if [[ -n "${__lock_file}" && -f "/tmp/${__lock_file}" ]]; then
+    ${__as_owner} rm -f "/tmp/${__lock_file}"
+  fi
+
   if [[ ! $- =~ e ]]; then
 # set +e, do nothing
     return 0
   fi
 
-  local __exit_code=$1
-  local __line_no=$2
-  if [ "$__exit_code" -eq 130 ]; then
-    echo "$__me terminated by user"
+  if [[ "${exitstatus}" -eq 0 ]]; then
+    return 0
+  fi
+
+  if [[ "${__handler_ran}" -eq 1 ]]; then
+    return 0
+  fi
+  __handler_ran=1
+
+  echo
+  if [[ "${exitstatus}" -eq 130 ]]; then
+    echo "${__me} terminated by user"
   else
-    echo "$__me terminated with exit code $__exit_code on line $__line_no"
-    if [ -n "${__command}" ]; then
-      echo "This happened during $__me ${__command} ${__params}"
+    echo "${__me} terminated with exit code ${exitstatus} on line ${line}, called from ${calling_line}"
+    if [[ -n "${__command}" ]]; then
+      echo "This happened during ${__me} ${__command} ${__params}"
     fi
   fi
-  if [ "$__during_update" -eq 1 ] && [ "$__during_migrate" -eq 1 ]; then
+  if [[ "${__during_update}" -eq 1 && "${__during_migrate}" -eq 1 ]]; then
     cp "${__env_file}" "${__env_file}".partial
     cp "${__env_file}".source "${__env_file}"
     echo
@@ -953,18 +1321,17 @@ __handle_error() {
 
 
 __update_help() {
-  echo "usage: $__me update [--refresh-targets] [--non-interactive] [--debug]"
+  echo "usage: ${__me} update [--refresh-targets] [--non-interactive] [--debug] [--trace]"
   echo
-  echo "Updates Eth Docker itself, as required the contents of \".env\", and the clients."
+  echo "Updates ${__project_name} itself, as required the contents of \".env\", and the clients."
   echo
-  echo "A combination of \"git pull\" for Eth Docker, some bash scripting to bring new variables from \"default.env\","
-  echo "and \"docker compose pull\" as well as \"docker compose build\" for the clients."
-  echo
-  echo "If warranted, will also offer resync when clients require it, or upgrade of PostgreSQL version."
+  echo "A combination of \"git pull\" for ${__project_name}, some bash scripting to bring new variables from \"default.env\","
+  echo "and \"${__compose_exe} pull\" as well as \"${__compose_exe} build\" for the clients."
   echo
   echo "\"--refresh-targets\" sets Docker tags, source targets, and repos of clients back to the defaults in \"default.env\"."
   echo "\"--non-interactive\" does not ask questions and assumes Yes for database resyncs and migrations."
   echo "\"--debug\" handles some CI sanity checks."
+  echo "\"--trace\" enables full bash-shell tracing with \"set -x\""
   echo
 }
 
@@ -999,16 +1366,16 @@ __full_help() {
   echo
   echo "The logs command can be appended by flags and specify the container(s). example: "
   echo
-  echo "  $__me logs -f --tail 50 ${__sample_service}"
+  echo "  ${__me} logs -f --tail 50 ${__sample_service}"
   echo "    shows logs only for ${__sample_service} service"
   echo
-  echo "$__me will attempt to use sudo as needed for Docker commands"
+  echo "${__me} will attempt to use sudo as needed for Docker commands"
   echo
 }
 
 
 help() {
-  case $* in
+  case "$*" in
     *update*) __update_help;;
     *) __full_help;;
   esac
@@ -1016,16 +1383,11 @@ help() {
 
 
 # Main body from here
-__env_file=.env
-__during_update=0
-__during_migrate=0
-__migrated=0
-__command=""
 __me="./$(basename "${BASH_SOURCE[0]}")"
 
-trap '__handle_error $? $LINENO' ERR
+trap '__handle_error $? $LINENO ${BASH_LINENO[0]}' ERR EXIT
 
-if [[ "$#" -eq 0 || "$*" =~ "-h" ]]; then # Lazy match for -h and --help but also --histogram, so careful here
+if [[ "$#" -eq 0 || "$*" = "--help" || "$*" = "-h" || "$*" = "update --help" || "$*" = "update -h" ]]; then
   help "$@"
   exit 0
 fi
@@ -1033,9 +1395,9 @@ fi
 cd "$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
 # Use this to make sure root doesn't end up owning files
 # shellcheck disable=SC2012
-OWNER=$(ls -ld . | awk '{print $3}')
+__owner=$(ls -ld . | awk '{print $3}')
 
-if [ "${OWNER}" == "root" ]; then
+if [[ "${__owner}" = "root" ]]; then
   echo "Please install ${__project_name} as a non-root user."
   exit 0
 fi
@@ -1050,64 +1412,81 @@ __prep_conffiles
 
 __check_for_snap
 
-if [ "$__command" = "install" ]; then
-  $__command "$@"
+# Don't check for Docker before it's installed
+if [[ "${__command}" = "install" ]]; then
+  install_command "$@"
   exit "$?"
 fi
 
-__handle_docker_sudo
+__handle_docker
 __check_compose_version
 
-if [ "${__old_compose}" -eq 1 ]; then
-  echo
-  echo "You are using docker-compose ${__compose_version}, which is unsupported by Docker, Inc."
-  echo "${__project_name} only supports Compose V2."
-  echo
-  echo "You can install it with \"sudo apt update && sudo apt install docker-compose-v2\"."
-  echo "You can remove the old docker-compose:"
-  echo "\"sudo apt-mark manual docker.io && sudo apt --autoremove remove docker-compose\"."
+# __check_compose_version already told the user what to do
+if [[ "${__old_compose}" -eq 1 && "${__compose_major}" -eq 1 ]]; then
   exit 0
 fi
 
-if [ "${__old_docker}" -eq 1 ]; then
+if [[ "${__old_docker}" -eq 1 ]]; then
   echo
   echo "Docker version ${__docker_version} detected. This version is no longer supported."
   echo "Please update to a current version. Supported versions can be seen at https://endoflife.date/docker-engine."
-  echo
-  echo "This should be as simple as \"sudo apt update && sudo apt dist-upgrade\" on Debian/Ubuntu"
-  echo "or updating Docker Desktop on macOS and Windows."
+  if [[ "${__distro}" = *"debian"* ]]; then
+    echo
+    if dpkg-query -W -f='${Status}' docker.io 2>/dev/null | grep -q "ok installed"; then
+      if [[ "${__os_major_version}" -lt 13 ]]; then
+        echo "Debian ${__os_major_version}'s docker.io is old. Please replace docker.io with docker-ce"
+        echo "See https://ethdocker.com/Usage/Prerequisites#switching-from-dockerio-to-docker-ce"
+        echo "Alternatively, upgrade to Debian 13 or later."
+      else
+        echo "Debian ${__os_major_version} ships with a newer docker.io."
+        echo "This is very unexpected, and ${__project_name} is not sure what to recommend."
+      fi
+    else
+      echo "This should be as simple as \"sudo apt update && sudo apt dist-upgrade\""
+    fi
+  elif [[ "${__distro}" = "ubuntu" ]]; then
+    echo
+    if dpkg-query -W -f='${Status}' docker.io 2>/dev/null | grep -q "ok installed"; then
+      if [[ "${__os_major_version}" -lt 25 ]]; then
+        echo "Ubuntu ${__os_major_version}.${__os_minor_version}'s docker.io is old. Please replace docker.io with docker-ce"
+        echo "See https://ethdocker.com/Usage/Prerequisites#switching-from-dockerio-to-docker-ce"
+        echo "Alternatively, upgrade to Ubuntu 26.04 or later."
+      else
+        echo "Ubuntu ${__os_major_version}.${__os_minor_version} ships with a newer docker.io."
+        echo "This is very unexpected, and ${__project_name} is not sure what to recommend."
+      fi
+    else
+      echo "This should be as simple as \"sudo apt update && sudo apt dist-upgrade\""
+    fi
+  else
+    echo
+    echo "On macOS and Windows, update Docker Desktop."
+  fi
   exit 0
 fi
 
 if ! __dodocker images >/dev/null 2>&1; then
-  echo "Please ensure you can call $__docker_exe before running ${__me}."
+  echo "Please ensure you can call ${__docker_exe} before running ${__me}."
   exit 1
 fi
 
 if ! __docompose --help >/dev/null 2>&1; then
-  echo "Please ensure you can call $__compose_exe before running ${__me}."
+  echo "Please ensure you can call ${__compose_exe} before running ${__me}."
   exit 1
 fi
 
-case "$__command" in
+case "${__command}" in
   help|update|up|start|down|stop|restart|version|logs|cmd|terminate|space)
-    $__command "$@";;
+    ${__command} "$@";;
   *)
-    echo "Unrecognized command $__command"
+    echo "Unrecognized command ${__command}"
     help
+    exit 1
     ;;
 esac
 
 __check_disk_space
 
-if [ "${__compose_upgraded}" -eq 1 ]; then
-  echo
-  echo "You updated Docker Compose to V2."
-  echo "The \"docker-compose\" command is gone and replaced with \"docker compose\"."
-  echo
-  echo "You can create an alias for \"docker-compose\" by adding this line to your \"~/.profile\":"
-  echo "alias docker-compose=\"docker compose\""
-  echo
-  echo "Optionally, you can switch to docker-ce."
-  echo "Please see https://ethdocker.com/Usage/Prerequisites#switching-from-dockerio-to-docker-ce for instructions."
+if [[ -n "${__warning_msg}" ]]; then
+  echo -e "${__warning_msg}"
 fi
