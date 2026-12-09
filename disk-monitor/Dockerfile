@@ -1,23 +1,17 @@
+# hadolint global ignore=DL3008
 FROM python:3.13-slim
 
-# Install system dependencies
-RUN apt-get update && apt-get install -y \
-    ioping \
-    && apt-get clean \
+RUN apt-get update && apt-get install -y --no-install-recommends ioping \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-COPY app/disk-monitor.py .
 COPY app/requirements.txt .
-RUN chmod 755 ./disk-monitor.py
-
 RUN pip install --no-cache-dir --require-hashes -r requirements.txt
 
-# Run as root since we need device access
-# In production, consider using --cap-add=SYS_ADMIN or mounting /dev with appropriate permissions
-USER root
+COPY --chmod=755 app/disk-monitor.py .
 
 EXPOSE 8000
 
+# Runs as root: ioping reads the raw block device
 CMD ["python", "disk-monitor.py"]
