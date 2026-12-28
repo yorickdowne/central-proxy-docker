@@ -18,6 +18,9 @@ services:
       # - --certificatesResolvers.letsencrypt.acme.caServer=https://acme-staging-v02.api.letsencrypt.org/directory
       - --log.level=${LOG_LEVEL:-info}
       - --providers.file.filename=/etc/traefik/dynamic/tls.yml
+      # Post-quantum only towards HTTPS backends; HTTP backends are unaffected. tls.yml covers the client side.
+      - --serversTransport.minVersion=VersionTLS13
+      - --serversTransport.curvePreferences=X25519MLKEM768,SecP256r1MLKEM768,SecP384r1MLKEM1024,MLKEM1024
       - --providers.docker=true
       - --providers.docker.exposedbydefault=false
       - --certificatesresolvers.letsencrypt.acme.dnschallenge=true
