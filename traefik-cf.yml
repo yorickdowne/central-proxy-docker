@@ -35,6 +35,8 @@ services:
       - --metrics
       - --metrics.prometheus
       - --global.sendAnonymousUsage
+      # Drop request headers such as X_Auth_User, which some backends read as X-Auth-User.
+      - --global.aliasHeadersStrategy=delete
       - --api.insecure=${TRAEFIK_INSECURE_API:-false}
     ports:
       - ${HOST_IP:-}:${TRAEFIK_WEB_PORT}:${TRAEFIK_WEB_PORT}/tcp
