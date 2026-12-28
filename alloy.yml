@@ -8,24 +8,91 @@ x-logging: &logging
 
 services:
   alloy:
-    image: grafana/alloy:latest
-    pid: host
+    image: grafana/alloy:${ALLOY_TAG:-latest}
+    environment:
+      - LOGS_LABEL=${LOGS_LABEL:-notset}
     volumes:
-      - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - ./alloy:/etc/alloy:ro
       - alloy-data:/var/lib/alloy/data
       - /var/run/docker.sock:/var/run/docker.sock:ro
-      - /:/rootfs:ro,rslave
-      - /proc:/host/proc:ro
-      - /sys:/sys:ro
+      - /etc/localtime:/etc/localtime:ro
+      - ${EXTRA_LOGS_MOUNT_PATH:-/dev/null}:${EXTRA_LOGS_MOUNT_PATH:-/dev/null}:ro
     command:
       - run
-      - /etc/alloy/config.alloy
+      - --server.http.listen-addr=0.0.0.0:12345
       - --storage.path=/var/lib/alloy/data
+      - /etc/alloy
     restart: unless-stopped
+    extra_hosts:  # So we can scrape node-exporter and targets on the host
+      - "host.docker.internal:host-gateway"
     labels:
       - metrics.scrape=true
       - metrics.path=/metrics
       - metrics.port=12345
+      - metrics.instance=alloy
+      - metrics.network=all
+      - logs.collect=true
+    <<: *logging
+
+  node-exporter:
+    image: ${NODE_EXPORTER_IMAGE:-quay.io/prometheus/node-exporter}:${NODE_EXPORTER_TAG:-latest}
+    pid: host
+    network_mode: host  # See all network interfaces
+    restart: unless-stopped
+    volumes:
+      - /:/rootfs:ro,rslave
+      - /sys:/host/sys:ro,rslave
+      - /etc/hostname:/etc/nodename:ro
+      - /etc/localtime:/etc/localtime:ro
+      - ${NODE_EXPORTER_COLLECTOR_MOUNT_PATH:-./node-exporter-text}:/tmp/text-collector:ro
+    command:
+      - '--path.rootfs=/rootfs'
+      - '--path.sysfs=/host/sys'
+      - '--path.udev.data=/rootfs/run/udev/data'
+      - '--collector.filesystem.mount-points-exclude=^/(dev|proc|sys|run|var/snap/.+|var/lib/docker.+)($$|/)'
+      - '--collector.textfile.directory=/tmp/text-collector'
+      - '--collector.netdev.device-exclude=^(veth.*|docker.*|br-.*)$$'
+      - '--web.listen-address=0.0.0.0:${NODE_EXPORTER_PORT:-9199}'
+      - '--no-collector.ipvs'
+      - '--no-collector.cpufreq'
+    labels:
+      - metrics.scrape=true
+      - metrics.path=/metrics
+      - metrics.host=host.docker.internal
+      - metrics.port=${NODE_EXPORTER_PORT:-9199}
+      - metrics.instance=node-exporter
+      - metrics.network=all
+      - logs.collect=true
+    <<: *logging
+
+  cadvisor:
+    restart: unless-stopped
+    image: ghcr.io/google/cadvisor:latest
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /:/rootfs:ro,rslave
+      - /var/run:/var/run
+      - /sys:/sys:ro
+      - /var/lib/docker:/var/lib/docker:ro,rslave
+    command:
+      - --docker_only
+    labels:
+      - metrics.scrape=true
+      - metrics.path=/metrics
+      - metrics.port=8080
+      - logs.collect=true
+    <<: *logging
+
+  cmf_docker_metrics:
+    image: ghcr.io/cryptomanufaktur-io/cmf-docker-metrics:main
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    labels:
+      - metrics.scrape=true
+      - metrics.path=/metrics
+      - metrics.port=9090
+      - logs.collect=true
     <<: *logging
 
 volumes:

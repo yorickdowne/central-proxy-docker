@@ -1,0 +1,13 @@
+// Copy to extra-logs.alloy to ship log files from the host. Set EXTRA_LOGS_MOUNT_PATH in .env to the
+// directory or file, so it is mounted into the Alloy container at the same path.
+local.file_match "extra_logs" {
+  path_targets = [{
+    __path__ = "/var/log/system.log",  // Path to log file, globs allowed
+    job      = "varlogs",              // Can be changed
+  }]
+}
+
+loki.source.file "extra_logs" {
+  targets    = local.file_match.extra_logs.targets
+  forward_to = [loki.write.local_loki.receiver]  // Same write target(s) as in loki-write.alloy
+}

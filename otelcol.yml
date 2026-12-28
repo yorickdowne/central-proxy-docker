@@ -16,4 +16,5 @@ services:
       - metrics.scrape=true
       - metrics.path=/metrics
       - metrics.port=8888
+      - logs.collect=true
     <<: *logging

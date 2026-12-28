@@ -16,11 +16,18 @@ services:
     <<: *logging
     # Access to raw block devices
     privileged: true
+    environment:
+      - DISK_MONITOR_PATH=${DISK_MONITOR_PATH:-/var/lib/docker}
     volumes:
       - /dev:/dev:ro
+      - /:/rootfs:ro,rslave  # To find the block device behind DISK_MONITOR_PATH
     command: ["python3", "disk-monitor.py", "--interval-seconds", "60"]
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/metrics"]
+      test:
+        - CMD
+        - python3
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://localhost:8000/metrics', timeout=4)
       interval: 60s
       timeout: 5s
       retries: 3
@@ -28,6 +35,7 @@ services:
       - metrics.scrape=true
       - metrics.path=/metrics
       - metrics.port=8000
+      - logs.collect=true
 
 networks:
   default:

@@ -1,0 +1,41 @@
+name: Test DDNS
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "traefik-utils/**"
+      - ".github/workflows/test-ddns.yml"
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test-ddns:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: traefik-utils/app
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          python-version: '3.15'
+          enable-cache: true
+          cache-dependency-glob: traefik-utils/app/uv.lock
+      - run: uv sync --locked
+      - run: uv run pytest
+
+  build-ddns:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: docker build -t ddns:ci traefik-utils
+      - name: Import modules in image
+        run: >-
+          docker run --rm ddns:ci python -c
+          "import updater, cf_provider, route53_provider, provider_registry"

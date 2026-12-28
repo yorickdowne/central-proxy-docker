@@ -11,18 +11,13 @@ services:
     image: traefik:${TRAEFIK_TAG}
     restart: "unless-stopped"
     command:
-      - --accesslog=${TRAEFIK_ACCESSLOG:-true}
-      - --accesslog.format=json
-      - --accesslog.filepath=/var/log/traefik/access.log
-      - --accesslog.bufferingsize=${TRAEFIK_ACCESSLOG_BUFFER:-10}
-      - --accesslog.fields.defaultmode=keep
-      - --accesslog.fields.headers.defaultmode=drop
-      - --accesslog.fields.headers.names.User-Agent=keep
-      - --accesslog.fields.headers.names.X-Forwarded-For=keep
+      # - --accesslog=true
+      # - --accesslog.format=json
+      # - --accesslog.fields.defaultmode=keep
+      # - --accesslog.fields.headers.defaultmode=keep
       # - --certificatesResolvers.letsencrypt.acme.caServer=https://acme-staging-v02.api.letsencrypt.org/directory
       - --log.level=${LOG_LEVEL:-info}
-      - --providers.file.directory=/configs
-      - --providers.file.watch=true
+      - --providers.file.filename=/etc/traefik/dynamic/tls.yml
       - --providers.docker=true
       - --providers.docker.exposedbydefault=false
       - --certificatesresolvers.letsencrypt.acme.dnschallenge=true
@@ -33,13 +28,18 @@ services:
       - --entrypoints.web.http.redirections.entrypoint.to=websecure
       - --entrypoints.web.http.redirections.entrypoint.scheme=https
       - --entrypoints.websecure.address=:${TRAEFIK_WEB_PORT}
+      - --entrypoints.websecure.transport.respondingTimeouts.readTimeout=${TRAEFIK_READ_TIMEOUT:-60s}
       - --metrics
       - --metrics.prometheus
       - --global.sendAnonymousUsage
+      - --api.insecure=${TRAEFIK_INSECURE_API:-false}
     labels:
       - metrics.scrape=true
       - metrics.path=/metrics
       - metrics.port=8080
+      - metrics.instance=traefik
+      - metrics.network=all
+      - logs.collect=true
     ports:
       - ${HOST_IP:-}:${TRAEFIK_WEB_PORT}:${TRAEFIK_WEB_PORT}/tcp
       - ${HOST_IP:-}:${TRAEFIK_WEB_HTTP_PORT}:${TRAEFIK_WEB_HTTP_PORT}/tcp
@@ -51,34 +51,13 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - certs:/letsencrypt
-      - accesslog:/var/log/traefik
       - ~/.aws:/root/.aws:ro
-      - ./traefik-utils/configs:/configs:ro
+      - ./traefik-utils/tls.yml:/etc/traefik/dynamic/tls.yml:ro
       - /etc/localtime:/etc/localtime:ro
     <<: *logging
 
-  # Rotates the Traefik access log. It is kept on disk only and never scraped: promtail reads
-  # /var/lib/docker/containers, and with accesslog.filepath nothing is written to stdout.
-  accesslog-rotate:
-    image: accesslog-rotate:local
-    pull_policy: never
-    build:
-      context: ./traefik-utils
-      dockerfile: Dockerfile.logrotate
-    restart: "unless-stopped"
-    environment:
-      - ACCESSLOG_RETENTION_DAYS=${ACCESSLOG_RETENTION_DAYS:-30}
-    volumes:
-      - accesslog:/var/log/traefik
-      - /etc/localtime:/etc/localtime:ro
-    logging:
-      driver: json-file
-      options:
-        max-size: 10m
-        max-file: "2"
-
   ddns:
-    image: ddns-aws:local
+    image: ddns:local
     pull_policy: never
     build:
       context: ./traefik-utils
@@ -89,17 +68,20 @@ services:
       - AWS_PROFILE=${AWS_PROFILE:-}
       - AWS_REGION=${AWS_REGION:-us-east-1}
       - AWS_HOSTED_ZONE_ID=${AWS_HOSTED_ZONE_ID}
-      - A_RECORD_NAME=${DDNS_SUBDOMAIN}.${DOMAIN}
+      - DNS_PROVIDER=route53
+      - DDNS_HOST=${DDNS_HOST}
+      - DOMAIN=${DOMAIN}
       - CNAME_LIST=${CNAME_LIST:-}
       - TTL=${TTL:-300}
       - LOG_LEVEL=${LOG_LEVEL:-info}
     volumes:
       - ~/.aws:/root/.aws:ro
+    labels:
+      - logs.collect=true
     <<: *logging
 
 volumes:
   certs:
-  accesslog:
 
 networks:
   default:

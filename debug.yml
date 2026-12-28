@@ -1,4 +1,4 @@
 services:
-  prometheus:
+  alloy:
     ports:
-      - 127.0.0.1:9090:9090/tcp
+      - 127.0.0.1:12345:12345/tcp

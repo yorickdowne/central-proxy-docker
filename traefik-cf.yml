@@ -11,18 +11,13 @@ services:
     image: traefik:${TRAEFIK_TAG}
     restart: "unless-stopped"
     command:
-      - --accesslog=${TRAEFIK_ACCESSLOG:-true}
-      - --accesslog.format=json
-      - --accesslog.filepath=/var/log/traefik/access.log
-      - --accesslog.bufferingsize=${TRAEFIK_ACCESSLOG_BUFFER:-10}
-      - --accesslog.fields.defaultmode=keep
-      - --accesslog.fields.headers.defaultmode=drop
-      - --accesslog.fields.headers.names.User-Agent=keep
-      - --accesslog.fields.headers.names.X-Forwarded-For=keep
+      # - --accesslog=true
+      # - --accesslog.format=json
+      # - --accesslog.fields.defaultmode=keep
+      # - --accesslog.fields.headers.defaultmode=keep
       # - --certificatesResolvers.letsencrypt.acme.caServer=https://acme-staging-v02.api.letsencrypt.org/directory
       - --log.level=${LOG_LEVEL:-info}
-      - --providers.file.directory=/configs
-      - --providers.file.watch=true
+      - --providers.file.filename=/etc/traefik/dynamic/tls.yml
       - --providers.docker=true
       - --providers.docker.exposedbydefault=false
       - --certificatesresolvers.letsencrypt.acme.dnschallenge=true
@@ -47,67 +42,41 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - certs:/letsencrypt
-      - accesslog:/var/log/traefik
-      - ./traefik-utils/configs:/configs:ro
+      - ./traefik-utils/tls.yml:/etc/traefik/dynamic/tls.yml:ro
       - /etc/localtime:/etc/localtime:ro
     labels:
       - metrics.scrape=true
       - metrics.path=/metrics
       - metrics.port=8080
+      - metrics.instance=traefik
+      - metrics.network=all
+      - logs.collect=true
     <<: *logging
 
-  # Rotates the Traefik access log. It is kept on disk only and never scraped: promtail reads
-  # /var/lib/docker/containers, and with accesslog.filepath nothing is written to stdout.
-  accesslog-rotate:
-    image: accesslog-rotate:local
+  ddns:
+    image: ddns:local
     pull_policy: never
     build:
       context: ./traefik-utils
-      dockerfile: Dockerfile.logrotate
-    restart: "unless-stopped"
-    environment:
-      - ACCESSLOG_RETENTION_DAYS=${ACCESSLOG_RETENTION_DAYS:-30}
-    volumes:
-      - accesslog:/var/log/traefik
-      - /etc/localtime:/etc/localtime:ro
-    logging:
-      driver: json-file
-      options:
-        max-size: 10m
-        max-file: "2"
-
-  cf-ddns:
-    image: ddns-cf:local
-    pull_policy: never
-    build:
-      context: ./traefik-utils
-      dockerfile: Dockerfile.cf
     restart: "unless-stopped"
     environment:
       - CF_DNS_API_TOKEN=${CF_DNS_API_TOKEN}
       - CF_ZONE_ID=${CF_ZONE_ID}
       - DOMAIN=${DOMAIN}
-      - A_RECORD_NAME=${DDNS_SUBDOMAIN}.${DOMAIN}
+      - DNS_PROVIDER=cloudflare
+      - DDNS_HOST=${DDNS_HOST}
       - CNAME_LIST=${CNAME_LIST:-}
-      - DDNS_PROXY=${DDNS_PROXY:-false}
+      - CF_PROXY=${CF_PROXY:-false}
       - TTL=${TTL:-300}
       - LOG_LEVEL=${LOG_LEVEL:-info}
     volumes:
       - /etc/localtime:/etc/localtime:ro
+    labels:
+      - logs.collect=true
     <<: *logging
-
-  curl-jq:
-    image: curl-jq:local
-    pull_policy: never
-    build:
-      context: ./traefik-utils
-      dockerfile: Dockerfile.jq
-    restart: "no"
-    profiles: ["tools"]
 
 volumes:
   certs:
-  accesslog:
 
 networks:
   default:
